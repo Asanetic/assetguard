@@ -59,7 +59,15 @@ export default function AllAlarms() {
     } catch { /* keep */ }
     finally { setLoading(false); }
   }
-  useEffect(() => { load(); }, []);
+  // Load once, then refresh IMMEDIATELY whenever the alarm set changes (new alarm, or
+  // one closed) — driven by AppShell's "ag:alarms-changed" event, so no blind timer.
+  // Filters/search/scroll are separate state, untouched.
+  useEffect(() => {
+    load();
+    const onChange = () => load();
+    window.addEventListener("ag:alarms-changed", onChange);
+    return () => window.removeEventListener("ag:alarms-changed", onChange);
+  }, []);
 
   function flash(msg) { setToast(msg); if (toastTimer.current) clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(""), 2400); }
 
@@ -160,7 +168,10 @@ export default function AllAlarms() {
                   return (
                     <tr key={a.id}>
                       <td>
-                        <div className={styles.alName}>{a.name}</div>
+                        <div className={styles.alName}>
+                          {isTest(a) ? <span style={{ marginRight: 6, fontSize: 10, fontWeight: 800, letterSpacing: 0.5, color: "#fff", background: "#2E6CF5", borderRadius: 6, padding: "2px 6px", verticalAlign: "middle" }}>TEST</span> : null}
+                          {a.name}
+                        </div>
                         <div className={styles.alMeta}>{a.id} · SN {a.serial}</div>
                       </td>
                       <td>

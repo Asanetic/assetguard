@@ -96,6 +96,7 @@ export async function tokensForAlarm(emails = [], priority = "", securityRegion 
               -- is the question the log has to be able to answer.
               CASE WHEN lower(u.email) = ANY($1::text[]) THEN 'Site contact'
                    WHEN u.role IN ('superadmin','admin')  THEN 'Administrator'
+                   WHEN u.role = 'noc'                    THEN 'Monitoring — NOC user'
                    ELSE 'Response team' END AS reason
          FROM technician_push_tokens p
          -- p.user_id is the JWT sub and is TEXT; users.id is numeric. The
@@ -151,6 +152,10 @@ export async function tokensForAlarm(emails = [], priority = "", securityRegion 
                   AND EXISTS (SELECT 1 FROM unnest(u.regions) AS ur
                                WHERE lower(ur) = lower($3::text))
                   AND (
+                    -- The RESPONSE side only. NOC users are pushed via their NOC-team
+                    -- membership instead (nocTeamMemberTokensForRegion), not by region
+                    -- role — so a NOC user is reached only when they belong to a NOC
+                    -- team that covers the site.
                     u.role IN ('field_resp', 'company_mgr', 'asst_mgr')
                     OR u.role LIKE 'sec\\_%'
                     OR EXISTS (
@@ -179,6 +184,54 @@ export async function tokensForAlarm(emails = [], priority = "", securityRegion 
   } catch (e) {
     if (!swallowMissing(e, "reach devices by push")) {
       console.error("[push] recipient lookup error:", e?.message || e);
+    }
+    return [];
+  }
+}
+
+/**
+ * Push tokens of the users who are MEMBERS of a NOC team that covers this site's
+ * region. This is the NOC push audience: a NOC operator is pushed an alarm only
+ * when they belong to a NOC team (Admin → NOC Teams) whose coverage includes the
+ * site's region — not merely because their role is 'noc'. A team with an empty
+ * coverage list is country-wide. The technician app is excluded. Never throws.
+ *
+ * NOC teams carry phones/emails for the control-room's own SMS/email; the MEMBERS
+ * (user accounts in team_members) are who gets the push on their handset.
+ */
+export async function nocTeamMemberTokensForRegion(securityRegion = null) {
+  try {
+    const { rows } = await query(
+      `SELECT p.token, u.id AS user_id, u.name, u.email, u.role,
+              'Monitoring — NOC team member' AS reason
+         FROM noc_teams nt
+         JOIN team_members tm ON tm.team_code = nt.code
+         JOIN users u ON u.id = tm.user_id
+         JOIN technician_push_tokens p ON p.user_id = u.id::text
+        WHERE p.disabled_at IS NULL
+          AND u.status = 'Active'
+          AND p.app IS DISTINCT FROM 'technician'
+          AND (
+                nt.covers IS NULL
+                OR array_length(nt.covers, 1) IS NULL
+                OR ($1::text IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM unnest(nt.covers) AS cv
+                       WHERE lower(cv) = lower($1::text)))
+              )`,
+      [securityRegion || null]
+    );
+    const seen = new Set();
+    const out = [];
+    for (const r of rows) {
+      if (seen.has(r.token)) continue;
+      seen.add(r.token);
+      out.push({ token: r.token, userId: r.user_id, name: r.name,
+                 email: r.email, role: r.role, reason: r.reason });
+    }
+    return out;
+  } catch (e) {
+    if (!swallowMissing(e, "reach NOC team members by push")) {
+      console.error("[push] NOC team member tokens:", e?.message || e);
     }
     return [];
   }

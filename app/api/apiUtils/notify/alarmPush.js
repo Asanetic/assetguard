@@ -22,7 +22,7 @@ import { insertNotification } from "../dataControl/notifications.js";
 // alarmPushTokens, NOT pushTokens: the latter reads `push_tokens`, which
 // nothing on this deployment writes — `mainapp/push/register` writes
 // `technician_push_tokens`. See the header of alarmPushTokens.js.
-import { tokensForAlarm, disableDeadTokens } from "../dataControl/alarmPushTokens.js";
+import { tokensForAlarm, disableDeadTokens, nocTeamMemberTokensForRegion } from "../dataControl/alarmPushTokens.js";
 import { resolveSiteAlertRecipients } from "./alarmNotify.js";
 import { isConfigured, sendToToken } from "./fcm.js";
 
@@ -193,7 +193,12 @@ export async function pushAlarmRaised(alarm, { siteId } = {}) {
   }
   try {
     if (!alarm || !alarm.id) return { skipped: true };
-    if (NEVER_PUSH.has(alarm.alarm_type)) return { skipped: true };
+    // Never push a NOTIFICATION_FAILED alarm — it is the "we could not reach you"
+    // record, addressed to whoever runs the platform, not a site alert. Guarded by
+    // type AND name, so it is skipped even if alarm_type is somehow absent.
+    if (NEVER_PUSH.has(alarm.alarm_type) || /notification\s*failed/i.test(String(alarm.name || ""))) {
+      return { skipped: true };
+    }
 
     // An explicit off switch, separate from "no credentials".
     //
@@ -236,6 +241,18 @@ export async function pushAlarmRaised(alarm, { siteId } = {}) {
         const seen = new Set(recipients.map((r) => r.token));
         recipients = recipients.concat(team.filter((t) => t.token && !seen.has(t.token)));
       } catch (e) { console.error("[push] disturbance team:", e?.message || e); }
+    }
+
+    // NOC push audience: the MEMBERS of a NOC team (Admin → NOC Teams) covering
+    // the site's region get the alarm on their handset. Critical only, matching
+    // the response team — a NOC operator is not buzzed for a Low Battery. De-duped
+    // by token so a NOC member who is also an admin/site contact buzzes once.
+    if (alarm.priority === "Critical") {
+      try {
+        const noc = await nocTeamMemberTokensForRegion(site?.security_region || null);
+        const seen = new Set(recipients.map((r) => r.token));
+        recipients = recipients.concat(noc.filter((t) => t.token && !seen.has(t.token)));
+      } catch (e) { console.error("[push] NOC team members:", e?.message || e); }
     }
 
     if (!recipients.length) {

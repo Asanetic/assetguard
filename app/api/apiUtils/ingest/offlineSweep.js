@@ -13,6 +13,7 @@
 import { listStaleDevices, setDeviceStatus } from "../dataControl/devices.js";
 import { insertLiveAlarm, clearOpenAlarm } from "../dataControl/alarms.js";
 import { hasOpenCriticalAlarm, reconcilePowerOffs } from "../dataControl/deviceCommands.js";
+import { runIncidentSweep } from "./incidentTracking.js";
 import { deviceDataUsage } from "../dataControl/dataUsage.js";
 import { query } from "../s_env/db.js";
 import { DEFAULTS, ALARM_TYPES } from "./alarmEngine.js";
@@ -23,10 +24,28 @@ const LOW_DATA_PCT = 0.10;
 
 const SWEEP_MS = 15 * 60 * 1000; // 15 min cadence
 
+// OPERATIONAL PAUSE for Device Offline detection. Set app_config 'offline_sweep'.pause_until
+// to an ISO timestamp to STOP the sweep flagging devices Offline / raising DEVICE_OFFLINE
+// until then (the rest of the maintenance sweep still runs). Auto-expires once the time
+// passes; delete the key to resume early. Returns the ISO string while paused, else null.
+async function offlineDetectionPauseUntil() {
+  try {
+    const { rows } = await query(`SELECT (value->>'pause_until_epoch')::bigint AS e FROM app_config WHERE key = 'offline_sweep'`);
+    const e = rows[0]?.e != null ? Number(rows[0].e) : null;
+    if (!e) return null;
+    const ms = e * 1000;
+    return Date.now() < ms ? new Date(ms).toISOString() : null;
+  } catch { return null; }
+}
+
 export async function runOfflineSweep() {
   let raised = 0;
   try {
-    const stale = await listStaleDevices(DEFAULTS.offline_hours);
+    // Operational pause: when set, skip Device Offline flagging (no DEVICE_OFFLINE
+    // alarms, no status flips) — the maintenance tasks below still run. Self-clears.
+    const pauseUntil = await offlineDetectionPauseUntil();
+    if (pauseUntil) console.log(`[offlineSweep] Device Offline detection PAUSED until ${pauseUntil} — not flagging devices Offline this run`);
+    const stale = pauseUntil ? [] : await listStaleDevices(DEFAULTS.offline_hours);
     for (const d of stale) {
       const hrs = Math.floor(Number(d.hours_silent) || 0);
       const age = hrs >= 48 ? `${Math.floor(hrs / 24)} d` : `${hrs} h`;
@@ -75,10 +94,17 @@ export async function runOfflineSweep() {
     try { await reconcilePowerOffs({ graceMin: 15 }); }
     catch (e) { console.error("[offlineSweep] poweroff reconcile error:", e?.message || e); }
     // Reconcile site status from devices (all offline → site Offline, etc.).
-    try {
-      const { recomputeAllSiteStatuses } = await import("../dataControl/sites.js");
-      await recomputeAllSiteStatuses();
-    } catch (e) { console.error("[offlineSweep] site recompute error:", e?.message || e); }
+    // PAUSED together with device-offline detection: the site rollup computes offline
+    // from last_seen independently, so without this a site would still flip Offline
+    // during the pause even though its devices are being held. Resumes with the sweep.
+    if (pauseUntil) {
+      console.log("[offlineSweep] site status recompute PAUSED (offline pause active)");
+    } else {
+      try {
+        const { recomputeAllSiteStatuses } = await import("../dataControl/sites.js");
+        await recomputeAllSiteStatuses();
+      } catch (e) { console.error("[offlineSweep] site recompute error:", e?.message || e); }
+    }
     // Drill mode: auto-close test alarms older than 30 min so they don't linger.
     try {
       const { closeStaleTestAlarms } = await import("../dataControl/alarms.js");
@@ -156,5 +182,17 @@ export function ensureOfflineSweep() {
   const testTimer = setInterval(closeTests, 60 * 1000);
   if (testTimer.unref) testTimer.unref();
 
-  console.log("[offlineSweep] started (offline every 15 min · test-close every 1 min)");
+  // INCIDENT sweep on a TIGHT 2-min cadence so a device that goes dark during a
+  // Geofence / Critical Motion incident is declared DEAD close to the 30-min mark
+  // (not up to 15 min late on the main sweep), and a resolved incident de-escalates
+  // promptly. Scoped to devices actually in incident tracking, so it is cheap.
+  const incident = async () => {
+    try { await runIncidentSweep(); }
+    catch (e) { console.error("[offlineSweep] incident sweep error:", e?.message || e); }
+  };
+  setTimeout(incident, 20 * 1000);
+  const incidentTimer = setInterval(incident, 2 * 60 * 1000);
+  if (incidentTimer.unref) incidentTimer.unref();
+
+  console.log("[offlineSweep] started (offline every 15 min · test-close every 1 min · incident every 2 min)");
 }

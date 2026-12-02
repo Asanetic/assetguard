@@ -14,6 +14,30 @@ import { reserveCall } from "../dataControl/geoUsage.js";
 const CACHE = new Map();          // fingerprint -> { location, error }
 const CACHE_MAX = 500;
 
+// -----------------------------------------------------------------------------
+// GOOGLE MAPS MONTHLY COST CAP (set from the VPS)
+// Every server-side Google API call (Geolocation on network packets, Geocoding for
+// road names, Roads for playback snapping) draws from a per-MONTH budget held in the
+// shared geo_usage table — so BOTH the ingest and web processes count against one cap
+// and the month's Google spend is bounded. Over the cap, the call is skipped and the
+// feature falls back (Unwired for geolocation, no road name, raw playback points).
+//
+// Set the limits in .env.local to YOUR free-tier numbers; defaults are below:
+//   GOOGLE_GEO_MONTHLY_CAP      (Geolocation API)   default 40000 / month
+//   GOOGLE_GEOCODE_MONTHLY_CAP  (Geocoding API)     default 10000 / month
+//   GOOGLE_ROADS_MONTHLY_CAP    (Roads API)         default  5000 / month
+// A cap of 0 blocks that API entirely. Caching already removes repeat calls, so the
+// counter only ticks on genuinely new lookups.
+// -----------------------------------------------------------------------------
+async function googleCapAllows(bucket, envVar, def) {
+  let cap = Number(process.env[envVar]);
+  if (!Number.isFinite(cap) || cap < 0) cap = def;
+  const res = await reserveCall(bucket, "month", cap);
+  if (res.allowed) return true;    // under cap, slot reserved
+  if (res.error) return true;      // counter unavailable → FAIL OPEN (never kill tracking on a DB blip)
+  return false;                    // genuine monthly cap reached → skip the Google call
+}
+
 function fingerprint(cells, wifi) {
   const c = (cells || []).map((x) => `${x.lac}:${x.cid}`).sort().join(",");
   const w = (wifi || []).map((x) => String(x.mac).toUpperCase()).sort().join(",");
@@ -162,6 +186,13 @@ export async function reverseGeocodeRoad(lat, lng) {
   apiKey = apiKey || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || "";
   if (!apiKey) return null;
 
+  // Monthly Geocoding budget (VPS cost cap). Over cap → no road name this month.
+  // Don't cache the skip, so it resumes when the budget resets or the cap is raised.
+  if (!(await googleCapAllows("google_geocode", "GOOGLE_GEOCODE_MONTHLY_CAP", 10000))) {
+    console.warn("[reverseGeocodeRoad] Google Geocoding MONTHLY CAP reached — skipping road lookup");
+    return null;
+  }
+
   const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${encodeURIComponent(`${lat},${lng}`)}&result_type=route&key=${encodeURIComponent(apiKey)}`;
   let road = null;
   try {
@@ -182,6 +213,43 @@ export async function reverseGeocodeRoad(lat, lng) {
   if (ROAD_CACHE.size >= ROAD_CACHE_MAX) ROAD_CACHE.delete(ROAD_CACHE.keys().next().value);
   ROAD_CACHE.set(key, road);
   return road;
+}
+
+/**
+ * Snap a path of points to the road network (Google Roads API, same Maps key).
+ * `path` is up to 100 { lat, lng } in travel order; returns a Map of
+ * originalIndex → { lat, lng } for the points that snapped to a road (points
+ * with no nearby road are omitted). Null on no key / error, so callers fall back
+ * to the raw points. Needs the Roads API enabled on the Maps key's project.
+ */
+export async function snapToRoads(path) {
+  if (!Array.isArray(path) || path.length < 2) return null;
+  let apiKey = "";
+  try { apiKey = (await getMapsConfig()).apiKey || ""; } catch {}
+  apiKey = apiKey || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || "";
+  if (!apiKey) return null;
+  // Monthly Roads budget (VPS cost cap). Over cap → raw playback points (no snapping).
+  if (!(await googleCapAllows("google_roads", "GOOGLE_ROADS_MONTHLY_CAP", 5000))) {
+    console.warn("[snapToRoads] Google Roads MONTHLY CAP reached — returning raw points");
+    return null;
+  }
+  const pathStr = path.slice(0, 100).map((p) => `${Number(p.lat)},${Number(p.lng)}`).join("|");
+  const url = `https://roads.googleapis.com/v1/snapToRoads?interpolate=false&key=${encodeURIComponent(apiKey)}&path=${encodeURIComponent(pathStr)}`;
+  try {
+    const res = await fetch(url);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !Array.isArray(data.snappedPoints)) {
+      if (data && data.error) console.warn("[snapToRoads] Google error:", data.error?.message || data.error);
+      return null;
+    }
+    const map = new Map();
+    for (const sp of data.snappedPoints) {
+      if (sp && sp.originalIndex != null && sp.location) {
+        map.set(Number(sp.originalIndex), { lat: sp.location.latitude, lng: sp.location.longitude });
+      }
+    }
+    return map;
+  } catch (e) { console.warn("[snapToRoads] network error:", e?.message || e); return null; }
 }
 
 // One lookup attempt — builds the payload, LOGS it to the terminal, and calls Google.
@@ -208,9 +276,17 @@ export async function geolocate({ cells = [], wifi = [], mcc = null, mnc = null 
   const fp = fingerprint(cells, wifi);
   if (CACHE.has(fp)) return CACHE.get(fp);
 
-  // Google is the primary resolver — ONE attempt only (no cells-only retry).
+  // Google is the primary resolver — ONE attempt only (no cells-only retry) — unless
+  // this month's Google Geolocation budget is spent, in which case we skip Google and
+  // let the Unwired backup below take it (keeping the month within the free limit).
   const firstLabel = cells.length && wifi.length ? "cells+wifi" : cells.length ? "cells" : "wifi";
-  let r = await locateOnce(cells, wifi, mcc, mnc, firstLabel);
+  let r;
+  if (await googleCapAllows("google_geolocation", "GOOGLE_GEO_MONTHLY_CAP", 40000)) {
+    r = await locateOnce(cells, wifi, mcc, mnc, firstLabel);
+  } else {
+    console.warn("[geolocate] Google Geolocation MONTHLY CAP reached — skipping Google, using backup only");
+    r = { lat: null, lng: null, accuracy: null, raw: null, error: "Google geolocation monthly cap reached (VPS cost cap)" };
+  }
   let usedFallback = false;
   let trials = null; // Unwired usage snapshot (used/cap/remaining/window), when the backup runs
 

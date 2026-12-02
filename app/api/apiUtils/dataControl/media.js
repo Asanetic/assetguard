@@ -98,16 +98,48 @@ const META = `id, site_id, site_code, site_name, photo_type, device_id, technici
               status, lat, lng, accuracy_m, taken_at, imprinted, mime, bytes,
               captured_by, created_at`;
 
-/** Newest first. Never selects `image` — that is what the byte route is for. */
+// Visibility scope: a photo belongs to whoever can VIEW its site or device, so
+// photos inherit exactly the region/list scope that sites and devices use
+// (regionScope.scopeFilterFor → { regions, siteIds }). A photo is in scope when
+// its site is in the caller's regions/list, OR when the device it documents sits
+// at such a site. Device-only photos (no site_id) are matched through the device.
+// Pass neither regions nor siteIds (both null/undefined) for an unscoped caller
+// (an admin, or a country-wide user) — then no scope filter is added.
+function photoScopeSql(regions, siteIds, params) {
+  if (Array.isArray(regions)) {
+    params.push(regions.map((r) => String(r).toLowerCase()));
+    const n = params.length;
+    return `(EXISTS (SELECT 1 FROM sites s
+                      WHERE s.id = site_photos.site_id
+                        AND lower(s.security_region) = ANY($${n}::text[]))
+          OR EXISTS (SELECT 1 FROM devices d JOIN sites s ON s.id = d.site_id
+                      WHERE (d.device_id = site_photos.device_id OR d.imei = site_photos.device_id)
+                        AND lower(s.security_region) = ANY($${n}::text[])))`;
+  }
+  if (Array.isArray(siteIds)) {
+    params.push(siteIds);
+    const n = params.length;
+    return `(site_photos.site_id = ANY($${n}::bigint[])
+          OR EXISTS (SELECT 1 FROM devices d
+                      WHERE (d.device_id = site_photos.device_id OR d.imei = site_photos.device_id)
+                        AND d.site_id = ANY($${n}::bigint[])))`;
+  }
+  return "";
+}
+
 /**
  * Newest first. Never selects `image` — that is what the byte route is for.
  *
+ * @param regions/siteIds  the caller's site-visibility scope (from
+ *   scopeFilterFor). A photo is returned only if its site/device is in scope, so
+ *   photos are visible to anyone who can view the site or device — and to no one
+ *   else. Both null/undefined = unscoped (admin / country-wide).
  * @param captured_by when set, only that person's captures. The Capture screen's
- *   Log tab passes it: a technician's log is THEIR log, and an unscoped list
- *   would hand every signed-in user every site's photos, complete with GPS fix
- *   and the name of whoever was standing there.
+ *   personal Log (no site/device filter) passes it so a technician's log is THEIR
+ *   log; the site/device galleries do not, so everyone who can see the site sees
+ *   all of its photos.
  */
-export async function listPhotos({ site_id, device_id, captured_by, limit = 50 } = {}) {
+export async function listPhotos({ site_id, device_id, captured_by, regions, siteIds, limit = 50 } = {}) {
   await ensureMediaTable();
   const capped = Math.min(Number(limit) || 50, 200);
 
@@ -115,19 +147,21 @@ export async function listPhotos({ site_id, device_id, captured_by, limit = 50 }
   const params = [];
   if (site_id !== undefined && site_id !== null && site_id !== "") {
     params.push(numericOrNull(site_id));
-    where.push(`site_id = $${params.length}`);
+    where.push(`site_photos.site_id = $${params.length}`);
   }
   // The device's own photo strip — what was fitted, and what it looked like.
   // Added with the technician app: an installation photographs the DEVICE, and
   // without this filter those photos are only reachable through the whole site.
   if (device_id !== undefined && device_id !== null && device_id !== "") {
     params.push(String(device_id));
-    where.push(`device_id = $${params.length}`);
+    where.push(`site_photos.device_id = $${params.length}`);
   }
   if (captured_by) {
     params.push(captured_by);
-    where.push(`captured_by = $${params.length}`);
+    where.push(`site_photos.captured_by = $${params.length}`);
   }
+  const scope = photoScopeSql(regions, siteIds, params);
+  if (scope) where.push(scope);
   params.push(capped);
 
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -146,12 +180,25 @@ export async function listPhotos({ site_id, device_id, captured_by, limit = 50 }
  * the row id — is useless the moment it leaves the browser, and these photos
  * get attached to emails and reports.
  */
-export async function getPhotoBytes(id) {
+export async function getPhotoBytes(id, { regions, siteIds, owner } = {}) {
   await ensureMediaTable();
+  // Same visibility rule as the list: the bytes are served only if the caller
+  // can view the photo's site or device. Without this, iterating the sequential
+  // :id would hand any signed-in user every image regardless of scope. Both null
+  // (admin / country-wide) = no scope filter.
+  const params = [Number(id)];
+  let scope = photoScopeSql(regions, siteIds, params);
+  // The bytes endpoint also backs the personal capture log, so a user can always
+  // see bytes for a photo THEY captured even if its site later moved out of their
+  // scope. (captured_by is set server-side from the session, so it is safe.)
+  if (scope && owner) {
+    params.push(owner);
+    scope = `(${scope} OR site_photos.captured_by = $${params.length})`;
+  }
   const { rows } = await query(
     `SELECT image, mime, site_code, site_name, photo_type, taken_at
-       FROM site_photos WHERE id = $1`,
-    [Number(id)]
+       FROM site_photos WHERE id = $1${scope ? ` AND ${scope}` : ""}`,
+    params
   );
   return rows[0] || null;
 }
@@ -189,4 +236,32 @@ export async function deletePhoto(id) {
   await ensureMediaTable();
   const { rowCount } = await query(`DELETE FROM site_photos WHERE id = $1`, [Number(id)]);
   return rowCount;
+}
+
+/**
+ * Delete many photos at once (admin housekeeping, to reclaim space).
+ *
+ * Returns how many rows went AND the bytes they held — the images live in the
+ * `image` BYTEA column, so a bulk delete is the thing that actually frees space
+ * in the table. (Postgres reclaims the file space on the next VACUUM / autovacuum;
+ * the rows are gone immediately either way.) Ids are coerced to positive integers,
+ * so a bad element is skipped rather than failing the whole call.
+ */
+export async function deletePhotos(ids) {
+  await ensureMediaTable();
+  const list = (Array.isArray(ids) ? ids : [])
+    .map((n) => Number(n))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (!list.length) return { deleted: 0, freedBytes: 0 };
+  const { rows } = await query(
+    `WITH gone AS (
+       DELETE FROM site_photos
+        WHERE id = ANY($1::int[])
+        RETURNING COALESCE(NULLIF(bytes, 0), octet_length(image)) AS b
+     )
+     SELECT COUNT(*)::int AS deleted, COALESCE(SUM(b), 0)::bigint AS freed FROM gone`,
+    [list]
+  );
+  const r = rows[0] || {};
+  return { deleted: Number(r.deleted) || 0, freedBytes: Number(r.freed) || 0 };
 }

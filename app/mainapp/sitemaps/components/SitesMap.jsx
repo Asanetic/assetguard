@@ -13,10 +13,10 @@ import { fetchMapsConfig, loadGoogleMaps, createWaveOverlay, sitePinIcon, siteSt
 function pillStyle(s) { const c = siteStatusColor(s); return { background: c + "22", color: c }; }
 
 const FILTERS = [
-  ["all", "All"], ["live", "Live"], ["testing", "Testing"], ["offline", "Offline"],
+  ["all", "All"], ["live", "Live"], ["active incident", "Active Incident"], ["testing", "Testing"], ["offline", "Offline"],
   ["inactive", "Inactive"], ["maintenance", "Maintenance"], ["smpms", "SMPMS"], ["pending", "Pending"],
 ];
-const LEGEND = ["Live", "Testing", "Offline", "Inactive", "Maintenance", "SMPMS", "Pending"];
+const LEGEND = ["Live", "Active Incident", "Testing", "Offline", "Inactive", "Maintenance", "SMPMS", "Pending"];
 
 function coordsOf(s) {
   const lat = s.lat != null ? Number(s.lat) : null;

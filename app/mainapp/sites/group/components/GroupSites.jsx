@@ -11,7 +11,7 @@ import styles from "./groupsites.module.css";
 import { siteStatusColor } from "../../../lib/googleMaps.js";
 import { useFacets } from "../../../lib/useFacets.js";
 
-const STATUSES = ["Live", "Testing", "Maintenance", "SMPMS", "Pending", "Offline", "Inactive"];
+const STATUSES = ["Live", "Active Incident", "Testing", "Maintenance", "SMPMS", "Pending", "Offline", "Inactive"];
 // Operators may push only these; Inactive/Offline are derived from the devices.
 const SITE_SETTABLE = ["Live", "Testing", "Maintenance"];
 const MUTE_UNITS = ["minutes", "hours", "days"];

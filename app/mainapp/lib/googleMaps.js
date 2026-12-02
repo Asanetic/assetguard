@@ -16,6 +16,7 @@ let _loadPromise = null;
 export const SITE_STATUS_COLOR = {
   live: "#10B981", testing: "#F59E0B", offline: "#EF4444", inactive: "#8B5CF6",
   maintenance: "#0EA5E9", smpms: "#EC4899", pending: "#64748B",
+  "active incident": "#D946EF",
 };
 export function siteStatusColor(status) {
   return SITE_STATUS_COLOR[String(status || "pending").toLowerCase()] || "#64748B";
@@ -41,8 +42,10 @@ export function sitePinIcon(maps, status) {
 export const DEVICE_STATUS_COLOR = {
   live: "#10B981", offline: "#EF4444", testing: "#F59E0B",
   inactive: "#8B5CF6", maintenance: "#0EA5E9", smpms: "#EC4899", pending: "#64748B",
+  "active incident": "#D946EF", // fuchsia — a live Geofence / Critical Motion incident (distinct from red/offline)
+  "in custody": "#0D9488",      // teal — device recovered / seized, set manually (batch)
 };
-export const DEVICE_STATUS_ORDER = ["Live", "Offline", "Testing", "Inactive", "Maintenance"];
+export const DEVICE_STATUS_ORDER = ["Live", "Active Incident", "Offline", "Testing", "Inactive", "Maintenance", "In Custody"];
 export function deviceStatusColor(status) {
   return DEVICE_STATUS_COLOR[String(status || "pending").toLowerCase()] || "#64748B";
 }

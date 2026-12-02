@@ -163,7 +163,23 @@ export async function updateSite(id, patch = {}) {
     `UPDATE sites SET ${sets.join(", ")} WHERE id = $${params.length} RETURNING *`,
     params
   );
-  return rows[0] || null;
+  const site = rows[0] || null;
+
+  // A device's display id encodes its site's number + name
+  // (001_NairobiHeadquarters_V), so when the site's NAME or CODE changes its
+  // devices must be renamed to match — otherwise their names keep pointing at
+  // the old site. renameDevicesForSite is idempotent (it skips devices already
+  // correctly named), so running it whenever name/code is in the patch is safe.
+  // Dynamic import so sites.js carries no static dependency on devices.js.
+  if (site && (patch.name !== undefined || patch.code !== undefined)) {
+    try {
+      const { renameDevicesForSite } = await import("./devices.js");
+      await renameDevicesForSite(id);
+    } catch (e) {
+      console.error("[updateSite] device rename after site change:", e?.message || e);
+    }
+  }
+  return site;
 }
 
 export async function deleteSite(id) {
@@ -214,7 +230,7 @@ export async function batchDeleteSites(ids = []) {
 
 const STATE_LABEL = {
   live: "Live", offline: "Offline", inactive: "Inactive",
-  testing: "Testing", maintenance: "Maintenance",
+  testing: "Testing", maintenance: "Maintenance", "in custody": "In Custody",
 };
 
 /** Push a status to all of a site set's devices (used for Live/Testing/Maintenance). */
@@ -257,8 +273,11 @@ export async function recomputeSiteStatus(siteId) {
 
   const { rows } = await query(
     `WITH eff AS (
-       SELECT CASE
-         WHEN lower(coalesce(d.status,'')) IN ('inactive','testing','maintenance')
+       SELECT d.id AS device_id,
+              d.device_id AS device_id_text,
+              d.imei,
+              CASE
+         WHEN lower(coalesce(d.status,'')) IN ('inactive','testing','maintenance','in custody')
            THEN lower(d.status)
          WHEN d.last_seen IS NULL THEN 'offline'
          WHEN now() - d.last_seen >
@@ -268,10 +287,25 @@ export async function recomputeSiteStatus(siteId) {
        END AS state
        FROM devices d
       WHERE d.site_id = $1
+     ),
+     -- Open (non-closed, non-test) incident alarms on THIS site's devices, split by
+     -- type. GEOFENCE_EXIT / CRITICAL_MOTION mean a tracker is leaving / being moved
+     -- off the site; DISTURBANCE means interference while the tracker is still present.
+     inc AS (
+       SELECT
+         bool_or(a.alarm_type IN ('GEOFENCE_EXIT','CRITICAL_MOTION')) AS geo_crit,
+         bool_or(a.alarm_type = 'DISTURBANCE')                        AS disturbance
+       FROM alarms a
+       JOIN eff e ON (a.device_id = e.device_id_text OR a.serial = e.imei)
+      WHERE lower(coalesce(a.status,'')) <> 'closed'
+        AND coalesce(a.source,'') <> 'test'
      )
      SELECT count(*)::int AS n,
             count(DISTINCT state)::int AS distinct_states,
-            min(state) AS only_state
+            min(state) AS only_state,
+            count(*) FILTER (WHERE state IN ('inactive','in custody'))::int AS parked,
+            COALESCE((SELECT geo_crit    FROM inc), false) AS geo_crit,
+            COALESCE((SELECT disturbance FROM inc), false) AS disturbance
        FROM eff`,
     [siteId]
   );
@@ -286,7 +320,23 @@ export async function recomputeSiteStatus(siteId) {
     await query(`UPDATE sites SET status = 'Pending' WHERE id = $1 AND status <> 'Pending'`, [siteId]);
     return "Pending";
   }
-  const next = r.distinct_states === 1 ? (STATE_LABEL[r.only_state] || "Live") : "Live";
+
+  // SITE STATUS PRECEDENCE (above the plain device roll-up):
+  //   1. Geofence / critical-motion incident open, OR every device parked
+  //      (Inactive after a declared-dead incident, or In Custody) → the site has
+  //      effectively lost its trackers → 'Inactive'.
+  //   2. Disturbance open and the tracker has NOT yet left → 'Active Incident'
+  //      (something is happening at the site, assets still present).
+  //   3. Otherwise the existing roll-up: one shared device state → that state,
+  //      a mix → 'Live'.
+  let next;
+  if (r.geo_crit || (r.n > 0 && r.parked === r.n)) {
+    next = "Inactive";
+  } else if (r.disturbance) {
+    next = "Active Incident";
+  } else {
+    next = r.distinct_states === 1 ? (STATE_LABEL[r.only_state] || "Live") : "Live";
+  }
   await query(`UPDATE sites SET status = $2 WHERE id = $1`, [siteId, next]);
   return next;
 }

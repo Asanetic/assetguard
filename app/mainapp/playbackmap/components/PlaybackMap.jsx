@@ -181,7 +181,10 @@ export default function PlaybackMap() {
           gmap.current = new maps.Map(mapRef.current, {
             center: cfg.defaultCenter, zoom: 13, mapTypeId: cfg.mapType || "roadmap",
             gestureHandling: "greedy", streetViewControl: false, fullscreenControl: false,
-            mapTypeControl: false, zoomControl: true, zoomControlOptions: { position: maps.ControlPosition.LEFT_TOP },
+            // Map | Satellite toggle. Top-right so it clears the top-left zoom control.
+            mapTypeControl: true,
+            mapTypeControlOptions: { mapTypeIds: ["roadmap", "satellite"], position: maps.ControlPosition.TOP_RIGHT },
+            zoomControl: true, zoomControlOptions: { position: maps.ControlPosition.LEFT_TOP },
           });
         }
         drawRoute();

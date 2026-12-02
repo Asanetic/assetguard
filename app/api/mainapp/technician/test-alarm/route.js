@@ -20,7 +20,7 @@ export const dynamic = "force-dynamic";
 
 import { NextResponse } from "next/server";
 import { getAuth } from "../../../apiUtils/authUtils/session.js";
-import { findTestAlarm } from "../../../apiUtils/dataControl/technician.js";
+import { findTestAlarm, markTestWindow } from "../../../apiUtils/dataControl/technician.js";
 
 /**
  * What counts as "the device answered the shake".
@@ -57,6 +57,12 @@ export async function GET(request) {
       { status: 400 }
     );
   }
+
+  // Stamp the LIVE test window for this device (fire-and-forget). It is this poll
+  // — which only runs during the test step, after settle — that tells the NOC
+  // board a test is live NOW, so the test alarm pops there at the same time the
+  // app sees it, and nothing from fitting/settling leaks onto the board earlier.
+  markTestWindow(deviceId, since);
 
   try {
     const alarm = await findTestAlarm({

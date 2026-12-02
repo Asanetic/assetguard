@@ -8,6 +8,41 @@
 
 import { query } from "../s_env/db.js";
 
+// ---- LIVE test-visibility window -------------------------------------------
+// A short-lived marker: "device X is in its LIVE test RIGHT NOW, window started
+// at <since>". The technician app writes it on every test-alarm poll, which only
+// runs AFTER the settle countdown, during the test step. The NOC board reads it
+// so a test alarm pops there at the SAME moment the app sees it — and NOT during
+// fitting, settling or any earlier handling, when no window exists. It
+// self-expires: once the app stops polling (test over / device live), the row
+// goes stale and the NOC stops showing it. See db/device_test_window.sql.
+let __testWinEnsured = null;
+export function ensureTestWindowTable() {
+  if (__testWinEnsured) return __testWinEnsured;
+  __testWinEnsured = query(
+    `CREATE TABLE IF NOT EXISTS device_test_window (
+       device_id TEXT PRIMARY KEY,
+       since     TIMESTAMPTZ NOT NULL,
+       polled_at TIMESTAMPTZ NOT NULL DEFAULT now()
+     )`
+  ).catch((e) => { __testWinEnsured = null; throw e; });
+  return __testWinEnsured;
+}
+
+/** Stamp (or refresh) the live test window for a device — called on each poll. */
+export async function markTestWindow(deviceId, since) {
+  if (!deviceId || !since) return;
+  try {
+    await ensureTestWindowTable();
+    await query(
+      `INSERT INTO device_test_window (device_id, since, polled_at)
+         VALUES ($1, $2, now())
+       ON CONFLICT (device_id) DO UPDATE SET since = EXCLUDED.since, polled_at = now()`,
+      [String(deviceId), since instanceof Date ? since.toISOString() : String(since)]
+    );
+  } catch (e) { console.error("[markTestWindow]", e?.message || e); }
+}
+
 /**
  * The longest a single on-site session may last.
  *

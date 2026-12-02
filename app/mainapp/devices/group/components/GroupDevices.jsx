@@ -12,11 +12,11 @@ import styles from "./groupdevices.module.css";
 import { deviceStatusColor } from "../../../lib/googleMaps.js";
 import { useFacets } from "../../../lib/useFacets.js";
 
-const STATUSES = ["Live", "Offline", "Testing", "Inactive", "Maintenance"];
+const STATUSES = ["Live", "Active Incident", "Offline", "Testing", "Inactive", "Maintenance", "In Custody"];
 const MUTE_UNITS = ["minutes", "hours", "days"];
-const CATEGORIES = [["site", "Site"], ["region", "Region"], ["st", "Status"], ["bat", "Battery level"], ["fw", "Firmware version"]];
-const CAT_LABEL = { site: "SITE", region: "REGION", st: "STATUS", bat: "BATTERY LEVEL", fw: "FIRMWARE VERSION" };
-const ALL_LABEL = { site: "All sites", region: "All regions", st: "All statuses", bat: "All battery levels", fw: "All firmware versions" };
+const CATEGORIES = [["site", "Site"], ["region", "Region"], ["st", "Status"], ["ori", "Orientation"], ["bat", "Battery level"], ["fw", "Firmware version"]];
+const CAT_LABEL = { site: "SITE", region: "REGION", st: "STATUS", ori: "ORIENTATION", bat: "BATTERY LEVEL", fw: "FIRMWARE VERSION" };
+const ALL_LABEL = { site: "All sites", region: "All regions", st: "All statuses", ori: "All orientations", bat: "All battery levels", fw: "All firmware versions" };
 const DATA_PLANS = ["1GB monthly", "2GB monthly", "5GB monthly", "10GB monthly"];
 const SIM_PROVIDERS = ["Safaricom", "Airtel", "Telkom"];
 const INTERVALS = ["30 seconds", "1 minute", "5 minutes", "15 minutes", "1 hour"];
@@ -114,8 +114,10 @@ export default function GroupDevices() {
   const [dataSummary, setDataSummary] = useState(null); // fleet data-bundle roll-up (all devices in scope)
   const [sites, setSites] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [cat, setCat] = useState("site");
-  const [val, setVal] = useState("");
+  // Every category is its own independent filter and they all AND together, so a
+  // search can be e.g. Region = Western AND Status = Live AND Orientation = V at
+  // once. Empty string = "All" for that dimension (no constraint).
+  const [filters, setFilters] = useState({ site: "", region: "", st: "", ori: "", bat: "", fw: "" });
   const [q, setQ] = useState("");   // free-text search over the device list
   const [selected, setSelected] = useState(() => new Set());
   const [opsOpen, setOpsOpen] = useState(false);
@@ -165,12 +167,16 @@ export default function GroupDevices() {
   }
   useEffect(() => { load(); }, []);
 
-  function catValue(d) {
-    if (cat === "site") return d.site_code || "";
-    if (cat === "region") return d.region || "—";
-    if (cat === "st") return String(d.status || "");
-    if (cat === "bat") return battBracket(d.battery);
-    if (cat === "fw") return d.firmware || "—";
+  function catValue(d, key) {
+    if (key === "site") return d.site_code || "";
+    if (key === "region") return d.region || "—";
+    if (key === "st") return String(d.status || "");
+    // Orientation is stored normalised to "Vertical" / "Horizontal" (see
+    // devices.js normOrientation), so the distinct values here are exactly those
+    // two — plus "—" for any device with none recorded.
+    if (key === "ori") return d.orientation || "—";
+    if (key === "bat") return battBracket(d.battery);
+    if (key === "fw") return d.firmware || "—";
     return "";
   }
   const siteName = useMemo(() => {
@@ -198,23 +204,32 @@ export default function GroupDevices() {
   }, [devices, selected, dataSummary]);
   const fmtMb = (mb) => (mb == null ? "—" : mb >= 1024 ? `${Math.round((mb / 1024) * 100) / 100} GB` : `${Math.round(mb)} MB`);
 
-  const values = useMemo(() => {
-    const set = new Set();
-    devices.forEach((d) => set.add(catValue(d)));
-    return Array.from(set).sort();
+  // Distinct option values for EVERY category at once, so each filter dropdown is
+  // populated independently.
+  const valuesByCat = useMemo(() => {
+    const sets = {}; CATEGORIES.forEach(([k]) => (sets[k] = new Set()));
+    devices.forEach((d) => CATEGORIES.forEach(([k]) => sets[k].add(catValue(d, k))));
+    const out = {}; CATEGORIES.forEach(([k]) => (out[k] = Array.from(sets[k]).sort()));
+    return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [devices, cat]);
+  }, [devices]);
+
+  const anyFilterActive = CATEGORIES.some(([k]) => filters[k]);
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase();
     return devices.filter((d) => {
-      if (val && catValue(d) !== val) return false;
+      // Every active category filter must match (AND).
+      for (const [k] of CATEGORIES) {
+        const v = filters[k];
+        if (v && catValue(d, k) !== v) return false;
+      }
       if (!term) return true;
-      return `${d.device_id || ""} ${d.imei || ""} ${d.sim || ""} ${d.site || ""} ${d.site_code || ""} ${d.status || ""} ${d.firmware || ""}`
+      return `${d.device_id || ""} ${d.imei || ""} ${d.sim || ""} ${d.site || ""} ${d.site_code || ""} ${d.status || ""} ${d.orientation || ""} ${d.firmware || ""}`
         .toLowerCase().includes(term);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [devices, cat, val, q]);
+  }, [devices, filters, q]);
 
   const shownIds = filtered.map((d) => d.id);
   const allShownSelected = shownIds.length > 0 && shownIds.every((id) => selected.has(id));
@@ -230,7 +245,8 @@ export default function GroupDevices() {
   const selectedDevices = devices.filter((d) => selected.has(d.id));
   const selCount = selectedDevices.length;
 
-  function changeCat(c) { setCat(c); setVal(""); }
+  function setFilter(key, value) { setFilters((f) => ({ ...f, [key]: value })); }
+  function clearFilters() { setFilters({ site: "", region: "", st: "", ori: "", bat: "", fw: "" }); }
 
   function runOp(op) {
     setOpsOpen(false);
@@ -623,21 +639,37 @@ export default function GroupDevices() {
         </div>
       </div>
 
-      {/* categorise by */}
+      {/* Filter by — one dropdown per category, ALL combine (AND) with each other
+          and with the free-text search below. */}
       <div className={styles.catRow}>
-        <div className={styles.catField}>
-          <span className={styles.catLbl}>CATEGORISE BY</span>
-          <select className={styles.select} style={{ width: 200 }} value={cat} onChange={(e) => changeCat(e.target.value)}>
-            {CATEGORIES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-          </select>
-        </div>
-        <div className={styles.catField}>
-          <span className={styles.catLbl}>{CAT_LABEL[cat]}</span>
-          <select className={styles.select} style={{ width: 240 }} value={val} onChange={(e) => setVal(e.target.value)}>
-            <option value="">{ALL_LABEL[cat]}</option>
-            {values.map((v) => <option key={v} value={v}>{cat === "site" ? (siteName[v] || v) : v}</option>)}
-          </select>
-        </div>
+        {CATEGORIES.map(([k]) => (
+          <div className={styles.catField} key={k}>
+            <span className={styles.catLbl}>{CAT_LABEL[k]}</span>
+            <select
+              className={styles.select}
+              style={{ width: 180, borderColor: filters[k] ? "#2e6cf5" : undefined }}
+              value={filters[k]}
+              onChange={(e) => setFilter(k, e.target.value)}
+            >
+              <option value="">{ALL_LABEL[k]}</option>
+              {valuesByCat[k].map((v) => (
+                <option key={v} value={v}>{k === "site" ? (siteName[v] || v) : v}</option>
+              ))}
+            </select>
+          </div>
+        ))}
+        {anyFilterActive && (
+          <button
+            type="button"
+            onClick={clearFilters}
+            style={{ height: 44, alignSelf: "flex-end", display: "inline-flex", alignItems: "center", gap: 6,
+                     padding: "0 14px", border: "1px solid #e2e8f0", borderRadius: 11, background: "#fff",
+                     color: "#dc2626", fontWeight: 600, fontSize: 13, cursor: "pointer" }}
+            title="Clear all filters"
+          >
+            <i className="ti ti-x" />Clear filters
+          </button>
+        )}
       </div>
 
       {/* Free-text search over the device list — same as the Group Sites search. */}

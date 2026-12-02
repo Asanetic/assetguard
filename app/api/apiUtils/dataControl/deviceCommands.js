@@ -65,7 +65,7 @@ export function commandArg(command) {
  *
  * @returns {Promise<{queued:number, command:string, pending:string, value:number} | {invalid:true, reason:string}>}
  */
-export async function queueParamChange({ ids = [], op, value, batchId = null, createdBy = null }) {
+export async function queueParamChange({ ids = [], op, value, batchId = null, createdBy = null, maxAttempts = 4 }) {
   const spec = paramOpSpec(op);
   if (!spec) return { invalid: true, reason: "unknown parameter" };
   const n = Math.round(Number(value));
@@ -73,7 +73,9 @@ export async function queueParamChange({ ids = [], op, value, batchId = null, cr
     return { invalid: true, reason: `out of range (${spec.min}–${spec.max})` };
   }
   const command = spec.toCmd(n);
-  const { queued } = await enqueueJobs({ ids, kind: "command", command, batchId, createdBy });
+  // maxAttempts lets a caller make a command retry more persistently (e.g. the incident
+  // escalation's UPT,6 must keep trying until the device actually accepts 6-min reporting).
+  const { queued } = await enqueueJobs({ ids, kind: "command", command, batchId, createdBy, maxAttempts });
   const devIds = ids.map(Number).filter(Number.isFinite);
   if (devIds.length) {
     try {
@@ -199,7 +201,7 @@ export async function syncDevicesConfig(deviceIds = [], { batchId, createdBy = n
   return { queued, synced: rows.length };
 }
 
-export async function enqueueJobs({ ids = [], kind = "firmware", command, batchId, createdBy = null, maxAttempts = 3 }) {
+export async function enqueueJobs({ ids = [], kind = "firmware", command, batchId, createdBy = null, maxAttempts = 4 }) {
   const devIds = ids.map(Number).filter(Number.isFinite);
   if (!devIds.length || !command) return { queued: 0, batchId };
   // Supersede only an active job of the SAME COMMAND on these devices — matched
@@ -322,6 +324,39 @@ export async function hasOpenCriticalAlarm(deviceIdText, imei) {
     [deviceIdText || null, String(imei ?? "")]
   );
   return rows.length > 0;
+}
+
+/**
+ * Should a firmware UPGRADE be HELD for this device right now?
+ *
+ * Normally yes while a REAL open Critical alarm is live (don't reflash a device the
+ * control room is actively responding to). BUT when the device — or its SITE — is in
+ * **Testing** or **Maintenance**, it is being worked on deliberately: any disturbance
+ * or alarm it throws is a drill, so firmware must NOT be held. In that state the device
+ * is free to accept and apply the upgrade even with a disturbance/alarm open.
+ *
+ * @returns {Promise<boolean>} true = hold the firmware; false = allow it to send.
+ */
+export async function firmwareHeldByAlarm(deviceIdText, imei, deviceId = null) {
+  try {
+    const { rows } = await query(
+      `SELECT lower(COALESCE(d.status,'')) AS dstatus, lower(COALESCE(s.status,'')) AS sstatus
+         FROM devices d
+         LEFT JOIN sites s ON s.id = d.site_id
+        WHERE ($1::bigint IS NOT NULL AND d.id = $1::bigint)
+           OR d.device_id = $2 OR btrim(d.imei) = btrim($3)
+        LIMIT 1`,
+      [deviceId != null && Number.isFinite(Number(deviceId)) ? Number(deviceId) : null,
+       deviceIdText || null, String(imei ?? "")]
+    );
+    const r = rows[0];
+    const underTest = r && (/^(testing|maintenance)$/.test(r.dstatus) || /^(testing|maintenance)$/.test(r.sstatus));
+    if (underTest) return false; // Maintenance / Testing → firmware always allowed
+  } catch (e) {
+    console.error("[firmwareHeldByAlarm] status check:", e?.message || e);
+    // fall through to the alarm check (fail safe: behave like before)
+  }
+  return await hasOpenCriticalAlarm(deviceIdText, imei);
 }
 
 /**

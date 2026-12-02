@@ -148,6 +148,20 @@ export async function resolveSiteAlertRecipients(siteId) {
     const client = await getClientCompany();
     if (client) people.push(...companyPeople(client, "Client company")); // all severities
   } catch (e) { console.error("[notify] company-contact resolve:", e?.message || e); }
+  // NOC recipients: everyone registered under this site's security region (Admin →
+  // NOC Teams; an empty coverage list = country-wide) — never every 'noc' user on the
+  // platform. TWO sources, both scoped to the teams that cover this region:
+  //   • the team MEMBERS, at their own account email (email + push; no SMS here);
+  //   • the team's own CONTACT addresses (and phones) saved on the NOC team.
+  // De-dup by value (flattenPeople) means a member who is also a listed team contact
+  // is reached once. Security-owned teams carry a "Security —" role so the
+  // Critical-only gate still applies to them.
+  try {
+    const { nocTeamMemberPeopleForRegion, nocTeamPeopleForRegion } = await import("../dataControl/response.js");
+    const nocRegion = site?.security_region || null;
+    people.push(...await nocTeamMemberPeopleForRegion(nocRegion)); // team members
+    people.push(...await nocTeamPeopleForRegion(nocRegion));       // team contact addresses
+  } catch (e) { console.error("[notify] region NOC resolve:", e?.message || e); }
   const { emails, phones } = flattenPeople(people);
   return { site, emails, phones };
 }
@@ -215,11 +229,16 @@ export async function resolveCriticalTeamUserRecipients(siteId = null) {
          JOIN user_sites us ON us.user_id = u.id AND us.site_id = $1
          LEFT JOIN companies c ON c.id = u.company_id
         WHERE u.status = 'Active'
+          -- NOC USERS ARE PUSH-ONLY: a user whose role is 'noc' (or who is at a
+          -- NOC-purpose company) is deliberately NOT reached by SMS/email here —
+          -- they get the alarm on their phone by push instead. Only the response
+          -- side (field_resp, sec_*, company/assistant managers, Response-purpose
+          -- companies) is texted/emailed.
           AND (
-                u.role IN ('field_resp', 'company_mgr', 'asst_mgr', 'noc')
+                u.role IN ('field_resp', 'company_mgr', 'asst_mgr')
                 OR u.role LIKE 'sec\\_%'
                 OR EXISTS (SELECT 1 FROM unnest(COALESCE(c.purposes, '{}')) AS purpose
-                            WHERE lower(purpose) IN ('response', 'noc'))
+                            WHERE lower(purpose) = 'response')
               )`,
       [siteId]
     );
@@ -351,22 +370,12 @@ export async function notifyDisturbanceEarly({ deviceIdText, serial, site, siteI
 
     const base = { alarmId: null, site: siteName, siteId: siteRow?.id ?? siteId ?? null, deviceId: deviceIdText || null, priority: "Critical", subject, category: "disturbance" };
     let attempted = 0, delivered = 0;
+    void sms; // SMS text kept for reference; warnings never text (see below).
 
-    // SMS config resolved ONCE up front (getSmsConfig hits the DB), so the SMS jobs
-    // below go straight to the provider with no per-message DB read in front of them.
-    const smsCfg = phones.length ? await getSmsConfig().catch(() => null) : null;
-
-    // FIRE SMS + EMAIL IMMEDIATELY. These IIFEs start the instant they're mapped,
-    // so the SMS request is on the wire before anything else runs. Nothing — push
-    // setup, the Firebase module import, the push-token DB lookup — is allowed to
-    // sit in front of the SMS send.
+    // A disturbance WARNING never sends SMS — SMS is for CRITICAL ALARMS only, not
+    // warnings. Warnings reach people by EMAIL and PUSH. (The final disturbance
+    // ALARM, which is Critical, texts via notifyAlarmRaised.)
     const jobs = [
-      ...phones.map((r) => (async () => {
-        attempted++; let status = "sent", error = null, res = null;
-        try { res = smsCfg ? await sendSmsWith(smsCfg, r.value, sms, { skipLog: true }) : await mosySendSMS(r.value, sms, { skipLog: true }); if (res.status === "success") delivered++; else { status = "failed"; error = res.message; } }
-        catch (e) { status = "failed"; error = e?.message || "send error"; }
-        await insertNotification({ ...base, channel: "sms", recipient: r.value, name: r.name, role: r.role, status, error, messageId: res?.data?.messageId, provider: res?.data?.provider });
-      })()),
       ...emails.map((r) => (async () => {
         // Email has no async receipt → a successful send is terminal 'delivered'.
         attempted++; let status = "delivered", error = null;
@@ -381,16 +390,21 @@ export async function notifyDisturbanceEarly({ deviceIdText, serial, site, siteI
     // Audience resolved at Critical scope (pulls in the region response team).
     try {
       const { isConfigured, sendToToken } = await import("./fcm.js");
-      const { tokensForAlarm } = await import("../dataControl/alarmPushTokens.js");
+      const { tokensForAlarm, nocTeamMemberTokensForRegion } = await import("../dataControl/alarmPushTokens.js");
       if (isConfigured()) {
         const baseRecips = await tokensForAlarm(emails.map((e) => e.value), "Critical", siteRow?.security_region || null);
-        // Also push to the NOC (all) + the site's response team (assigned or in
-        // region), de-duped by token so no handset is pushed twice.
+        // Also push to the site's response team (assigned or in region) and the
+        // MEMBERS of the NOC team(s) covering the site, de-duped by token so no
+        // handset is pushed twice.
         let recips = baseRecips;
         try {
           const teamTokens = await disturbanceTeamTokens(siteRow?.id ?? siteId ?? null, siteRow?.security_region || null);
+          const nocTokens = await nocTeamMemberTokensForRegion(siteRow?.security_region || null);
           const seen = new Set(baseRecips.map((r) => r.token));
-          recips = baseRecips.concat(teamTokens.filter((t) => t.token && !seen.has(t.token)));
+          recips = baseRecips.slice();
+          for (const t of [...teamTokens, ...nocTokens]) {
+            if (t.token && !seen.has(t.token)) { seen.add(t.token); recips.push(t); }
+          }
         } catch (e) { console.error("[notify] disturbance team push (warning):", e?.message || e); }
         const pushMsg = {
           notification: { title: `Disturbance warning ${step}/${total}: ${where}`, body: `${dev} · ${when}` },
@@ -560,13 +574,17 @@ export async function notifyAlarmRaised(alarm, { siteId, deviceStatus, deviceArm
 
     let attempted = 0, delivered = 0, emailAttempted = 0, emailDelivered = 0;
 
+    // SMS fires for CRITICAL-tier alarms ONLY (never High/Medium/Low, never
+    // warnings). Email still goes to everyone the alarm is allowed to reach. So a
+    // non-critical alarm emails its contacts but texts no one.
+    const smsOn = isCritical && phones.length > 0;
     // SMS config resolved ONCE up front (getSmsConfig hits the DB), so each SMS job
     // goes straight to the provider with no per-message DB read in front of it.
-    const smsCfg = phones.length ? await getSmsConfig().catch(() => null) : null;
+    const smsCfg = smsOn ? await getSmsConfig().catch(() => null) : null;
 
     // FIRE SMS FIRST — its IIFE starts the instant it's mapped, so the SMS request
     // is on the wire before the email jobs even begin. Nothing waits ahead of it.
-    const smsJobs = phones.map((r) => (async () => {
+    const smsJobs = (smsOn ? phones : []).map((r) => (async () => {
       attempted++;
       let status = "sent", error = null, res = null;
       try {
@@ -589,26 +607,42 @@ export async function notifyAlarmRaised(alarm, { siteId, deviceStatus, deviceArm
 
     await Promise.all([...smsJobs, ...emailJobs]);
 
-    // Surface a delivery failure as a Medium NOTIFICATION_FAILED alarm when:
-    //   • the EMAIL channel reached NO ONE it tried (any severity) — an
-    //     undelivered email must be visible, or nobody knows the alert missed; OR
-    //   • a CRITICAL alert reached no one on ANY channel (the original rule).
-    // insertLiveAlarm de-dupes per (device, NOTIFICATION_FAILED), so a run of
-    // failures doesn't stack. (SMS is wired separately later.)
-    const emailAllFailed = emailAttempted > 0 && emailDelivered === 0;
-    const criticalAllFailed = isCritical && attempted > 0 && delivered === 0;
-    if (emailAllFailed || criticalAllFailed) {
-      try {
-        const detail = emailAllFailed
-          ? `${alarm.name} — email ${emailDelivered}/${emailAttempted} delivered`
-          : `${alarm.name} — 0/${attempted} delivered`;
-        await insertLiveAlarm({
-          alarmType: "NOTIFICATION_FAILED",
-          value: detail,
-          deviceIdText: alarm.device_id || null, site: siteName,
-          at: alarm.created_at || null,
-        });
-      } catch {}
+    // NOTIFICATION_FAILED is raised ONLY when the alarm reached NOBODY on ANY
+    // channel — email AND SMS AND push all failed (or had no recipients). A single
+    // channel failing (e.g. email throttled) is NOT a failure if push or SMS still
+    // delivered. One channel succeeding must suppress it.
+    //
+    // Email+SMS results are known here; PUSH is a separate async path (the
+    // alarms.js hook → pushAlarmRaised), so we can't see it synchronously. Every
+    // channel writes a row to `notifications` keyed by alarm_id, so when email+SMS
+    // reached no one we re-check that table a few seconds later (once push has had
+    // time to land) and raise NOTIFICATION_FAILED only if NOT ONE row succeeded.
+    // insertLiveAlarm de-dupes per (device, NOTIFICATION_FAILED), so it can't stack.
+    if (attempted > 0 && delivered === 0) {
+      const alarmId = alarm.id, devId = alarm.device_id || null;
+      const siteNm = siteName, created = alarm.created_at || null, nm = alarm.name;
+      const timer = setTimeout(async () => {
+        try {
+          const { rows } = await query(
+            `SELECT count(*) FILTER (WHERE status IN ('sent','delivered')) AS ok,
+                    count(*) AS total
+               FROM notifications WHERE alarm_id = $1`,
+            [String(alarmId)]
+          );
+          const ok = Number(rows[0]?.ok || 0), total = Number(rows[0]?.total || 0);
+          if (total > 0 && ok === 0) {
+            await insertLiveAlarm({
+              alarmType: "NOTIFICATION_FAILED",
+              value: `${nm} — 0 delivered on any channel (email/SMS/push all failed)`,
+              deviceIdText: devId, site: siteNm, at: created,
+            });
+            console.log(`[notify] alarm ${alarmId} reached NOBODY on any channel → NOTIFICATION_FAILED`);
+          } else {
+            console.log(`[notify] alarm ${alarmId} email/SMS failed but ${ok}/${total} delivered elsewhere — no failure alarm`);
+          }
+        } catch (e) { console.error("[notify] all-channel failure check:", e?.message || e); }
+      }, 6000);
+      timer.unref?.();
     }
     console.log(`[notify] alarm ${alarm.id} (${alarm.name}) → ${delivered}/${attempted} delivered to ${siteName || "site"}`);
     return { attempted, delivered };

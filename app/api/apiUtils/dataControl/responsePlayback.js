@@ -5,6 +5,7 @@
 // page. Everything is timed in seconds from a single t0 = the earliest fix of any
 // track in the window, so target and responders stay in sync.
 import { query } from "../s_env/db.js";
+import { smoothTrack, snapTrackToRoads } from "./playback.js";
 
 const EAT_OFFSET = 3 * 3600; // Africa/Nairobi = UTC+3 (display clock)
 
@@ -78,11 +79,11 @@ export async function responsePlayback(deviceId, fromIso, toIso, sources = []) {
   // Target.
   let target = null;
   if (tRows.length) {
-    const points = tRows.map((r) => ({
+    const points = await snapTrackToRoads(smoothTrack(tRows.map((r) => ({
       t: rel(r.ts), lat: Number(r.lat), lng: Number(r.lng),
       spd: Math.round(Number(r.speed) || 0), src: srcOf(r.loc_source),
       acc: r.accuracy == null ? null : Math.round(Number(r.accuracy)),
-    }));
+    }))));
     let maxSpeed = 0; for (const p of points) maxSpeed = Math.max(maxSpeed, p.spd);
     const last = points[points.length - 1];
     target = {

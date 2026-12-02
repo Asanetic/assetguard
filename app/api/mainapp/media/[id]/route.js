@@ -10,6 +10,7 @@ export const dynamic = "force-dynamic";
 import { NextResponse } from "next/server";
 import { getPhotoBytes, getPhotoMeta, deletePhoto } from "../../../apiUtils/dataControl/media.js";
 import { getAuth } from "../../../apiUtils/authUtils/session.js";
+import { scopeFilterFor } from "../../../apiUtils/authUtils/regionScope.js";
 import { logAudit } from "../../../apiUtils/dataControl/audit.js";
 
 const EXT = { "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp" };
@@ -42,7 +43,8 @@ function downloadName(row) {
 }
 
 export async function GET(request, { params }) {
-  if (!getAuth(request))
+  const me = getAuth(request);
+  if (!me)
     return NextResponse.json({ error: "Not signed in" }, { status: 401 });
 
   const { id: idParam } = await params;
@@ -51,8 +53,20 @@ export async function GET(request, { params }) {
 
   const { searchParams } = new URL(request.url);
 
+  // The bytes are visible to anyone who can view the photo's site or device —
+  // the same scope as the gallery list. Admins / country-wide users are
+  // unscoped; everyone else only gets images for sites/devices in their scope,
+  // so the sequential :id can't be walked to pull the whole estate's photos.
+  const admin = me.role === "admin" || me.role === "superadmin";
+  const scope = admin
+    ? { regions: null, siteIds: null }
+    : { ...(await scopeFilterFor(me)), owner: me.name || me.email || "\u0000" };
+
   try {
-    const row = await getPhotoBytes(id);
+    const row = await getPhotoBytes(id, scope);
+    // A real photo that is simply out of the caller's scope returns null here and
+    // reads as 404 — the same answer as a missing id, which is what we want: it
+    // does not confirm the photo exists to someone who may not see it.
     if (!row) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
     const headers = {

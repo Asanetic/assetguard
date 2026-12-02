@@ -49,6 +49,20 @@ export const DEFAULTS = {
   low_data_mb: 1,             // SIM bundle ≤ this (MB) => Low Data (Medium)
   speed_alert_kph: 5,
   geofence_radius_m: 30,
+  // NETWORK (Wi-Fi / LBS / Wi-Fi+LBS) geofence FLOOR. A network fix can sit a
+  // kilometre from the device's true spot, so for a network-located packet we
+  // never raise a geofence breach unless the device is beyond THIS distance —
+  // and that is checked AFTER the fix's ± accuracy is taken off (see evaluate).
+  // GPS fixes (±~10 m) are unaffected and keep the configured geofence_radius_m.
+  geofence_network_floor_m: 1000,
+  // A GEOFENCE_EXIT is raised only after this many CONSECUTIVE "outside" readings
+  // (accuracy-adjusted), so one bad network estimate never alarms. Default 3.
+  geofence_confirm_count: 3,
+  // PLAUSIBILITY: a reading is ignored for the geofence if moving from the last
+  // accepted position to it would need more than this speed — it's a bad position
+  // estimate (e.g. a 92 km LBS jump in 3 s), not real travel. km/h. GPS fixes
+  // bypass this (they're authoritative).
+  geofence_max_speed_kph: 150,
   // NET accelerometer motion = |sqrt(x²+y²+z²) − 1000mg| (gravity removed;
   // orientation-independent since a resting cell reads ~1 g in any pose).
   disturb_mems_mg: 1800,  // net vector floor for a disturbance (rest idles ~1450 mg; below 1800 = still)
@@ -94,16 +108,38 @@ export const DEFAULTS = {
 
 const numOr = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
 
+// Battery alarms use a TWO-READING confirmation (agreed 19 Nov 2026), never
+// raised on a single reading — see the battery block in evaluate(). The flat 1 h
+// grace added to a device's offline window; also the longest a battery-pending
+// flag stays valid (a longer gap means the device went offline, so a low reading
+// on return starts fresh rather than confirming a day-old one).
+const OFFLINE_GRACE_SEC = 3600;
+
+// Confirmation is across REPORTS, not datastreams. One scheduled 12/24 h report
+// can contain MORE THAN ONE datastream (several packets in the same wake cycle),
+// and the device also sends event-driven packets between reports — all carrying a
+// battery value. None of those extra datastreams count as a second reading: a low
+// battery is confirmed only by the NEXT SCHEDULED REPORT still being low. We tell
+// the next report from same-report datastreams by time: the confirming reading
+// must come at least minGap after the first, where minGap is 75 % of the device's
+// report interval (wake_interval_sec), floored at 4 h. So datastreams minutes/
+// hours apart are ignored; the ~12/24 h-later report confirms.
+const BATT_CONFIRM_MIN_FRACTION = 0.75;
+const BATT_CONFIRM_MIN_FLOOR_SEC = 4 * 3600;
+
 // Editable alarm thresholds — the single source of truth shared by the engine,
 // the config API and the editor UI. Each device stores overrides (flat keys) in
 // devices.config; anything unset falls back to DEFAULTS.
 export const THRESHOLD_FIELDS = [
   { key: "high_temp_c",          label: "High Temperature", unit: "°C",   min: 0,   max: 150,   tier: "High",     help: "Alarm when enclosure temp is above this." },
-  { key: "low_battery_pct",      label: "Low Battery",      unit: "%",    min: 1,   max: 100,   tier: "Medium",   help: "Alarm at or below this charge." },
-  { key: "critical_battery_pct", label: "Critical Battery", unit: "%",    min: 1,   max: 100,   tier: "High",     help: "Escalates to High at or below this charge." },
+  { key: "low_battery_pct",      label: "Low Battery",      unit: "%",    min: 1,   max: 100,   tier: "Medium",   help: "Low battery below this charge (exactly this value is still normal). Confirmed over two readings." },
+  { key: "critical_battery_pct", label: "Critical Battery", unit: "%",    min: 1,   max: 100,   tier: "High",     help: "Critically low below this charge (exactly this value counts as Low). Confirmed over two readings." },
   { key: "offline_hours",        label: "Device Offline",   unit: "h",    min: 1,   max: 720,   tier: "High",     help: "Alarm when not seen for longer than this (a flat 1 h grace is added, so the default 24 h fires at 25 h). Independent of the reporting interval." },
   { key: "low_data_mb",          label: "Low Data",         unit: "MB",   min: 0,   max: 100000,tier: "Medium",   help: "Alarm when SIM bundle is at or below this." },
-  { key: "geofence_radius_m",    label: "Geofence Radius",  unit: "m",    min: 5,   max: 100000,tier: "Critical", help: "Distance from site that counts as a violation." },
+  { key: "geofence_radius_m",    label: "Geofence Radius",  unit: "m",    min: 5,   max: 100000,tier: "Critical", help: "Distance from site that counts as a violation (GPS fixes)." },
+  { key: "geofence_network_floor_m", label: "Geofence Net Floor", unit: "m", min: 100, max: 100000, tier: "Critical", help: "Wi-Fi / LBS fixes only: minimum distance before a geofence can fire, after the fix's accuracy is subtracted. Stops coarse network fixes false-firing. Default 1000 m." },
+  { key: "geofence_confirm_count", label: "Geofence Confirmations", unit: "readings", min: 1, max: 10, tier: "Critical", help: "Consecutive outside readings required before a geofence alarm is raised. Default 3." },
+  { key: "geofence_max_speed_kph", label: "Geofence Max Speed", unit: "km/h", min: 10, max: 2000, tier: "Critical", help: "A reading is ignored for the geofence if reaching it from the last position would need more than this speed (a bad position estimate). GPS fixes bypass it. Default 150." },
   { key: "speed_alert_kph",      label: "Critical Speed",   unit: "km/h", min: 1,   max: 300,   tier: "Critical", help: "Off-site speed that raises Critical Motion." },
   { key: "disturb_mems_mg",      label: "Disturbance",      unit: "mg",   min: 200, max: 8000,  tier: "Critical", help: "Net accelerometer motion (gravity removed) that counts as a disturbance. Rest idles ~1450 mg; below this = still." },
   { key: "motion_mems_mg",       label: "Critical Motion",  unit: "mg",   min: 200, max: 8000,  tier: "Critical", help: "Net accelerometer motion (gravity removed), sustained, that raises Critical Motion." },
@@ -117,9 +153,16 @@ export function resolveConfig(device) {
     critical_battery_pct: numOr(c.critical_battery_pct, DEFAULTS.critical_battery_pct),
     high_temp_c: numOr(c.high_temp_c, DEFAULTS.high_temp_c),
     offline_hours: numOr(c.offline_hours, DEFAULTS.offline_hours),
+    // The device's scheduled report interval (sleep/wake). Default 24 h. Used to
+    // size the battery two-reading confirmation gap, so the second low reading
+    // must be a genuinely-later report, not the next packet.
+    wake_interval_sec: Math.max(60, numOr(c.wake_interval_sec, numOr(c.wake?.interval_sec, 86400))),
     low_data_mb: numOr(c.low_data_mb, DEFAULTS.low_data_mb),
     speed_alert_kph: numOr(c.speed_alert_kph, DEFAULTS.speed_alert_kph),
     geofence_radius_m: numOr(c.geofence_radius_m, numOr(c.geofence?.radius_m, DEFAULTS.geofence_radius_m)),
+    geofence_network_floor_m: numOr(c.geofence_network_floor_m, numOr(c.geofence?.network_floor_m, DEFAULTS.geofence_network_floor_m)),
+    geofence_confirm_count: Math.max(1, numOr(c.geofence_confirm_count, DEFAULTS.geofence_confirm_count)),
+    geofence_max_speed_kph: Math.max(1, numOr(c.geofence_max_speed_kph, DEFAULTS.geofence_max_speed_kph)),
     geofence_enabled: c.geofence?.enabled !== false,
     disturb_mems_mg: numOr(c.disturb_mems_mg, numOr(c.disturbance?.mems_mg, DEFAULTS.disturb_mems_mg)),
     motion_mems_mg: numOr(c.motion_mems_mg, numOr(c.motion?.mems_mg, DEFAULTS.motion_mems_mg)),
@@ -155,37 +198,90 @@ export function evaluate(t, device, site, state = {}) {
   const name = device?.device_id || device?.imei || t.imei;
   if (!Array.isArray(state.dyn)) state.dyn = [];
   if (typeof state.breached !== "boolean") state.breached = false;
+  // Per-packet battery signals store.js reads after evaluate — reset every call so
+  // a signal set on an earlier packet never leaks into one with no battery reading.
+  state.battClearNormal = false;   // a normal reading → clear any open battery alarm
+  state.battSupersede = null;      // escalation → clear this now-superseded battery type
 
   const hasPos = t.lat != null && t.lng != null && site && site.lat != null && site.lng != null;
   const at = { lat: t.lat ?? null, lng: t.lng ?? null };
   let dist = null;
 
-  // ---- geofence ----
-  if (hasPos) {
-    dist = haversineMeters(Number(site.lat), Number(site.lng), at.lat, at.lng);
-    // GPS uses the set geofence radius (fix is ≈ ±10 m). A NETWORK fix (Wi-Fi / LBS /
-    // Wi-Fi+LBS) is far coarser, so we require the device to be beyond the zone by MORE
-    // than the fix's ± blur: breach only when dist > geofence_radius + accuracy. That
-    // respects the set radius AND the accuracy, so a coarse fix near a small site (or a
-    // mid-range fix inside a large site) never false-fires. Unknown accuracy ⇒ radius.
-    // Accuracy cushion applies to EVERY fix type now, GPS included: breach only
-    // when the device is beyond the zone by MORE than the fix's ± blur, i.e.
-    // dist > geofence_radius + accuracy. A GPS fix carries accuracy ≈ 10 m, a
-    // network fix (Wi-Fi / LBS / Wi-Fi+LBS) carries its own (coarser) value, so
-    // this respects both the set radius AND the fix's uncertainty and never
-    // false-fires on the edge of the zone. Unknown accuracy ⇒ radius only.
-    const acc = (t.accuracy && t.accuracy > 0) ? t.accuracy : 0;
-    const threshold = c.geofence_radius_m + acc;
-    state.breached = dist > threshold;
-    if (c.geofence_enabled && state.breached) {
-      alarms.push({ type: ALARM_TYPES.GEOFENCE_EXIT, severity: "warning",
-        message: t.fixValid
-          ? `Geofence exit — ${name} is ${Math.round(dist)} m from site (radius ${c.geofence_radius_m} m + ±${Math.round(acc)} m GPS accuracy)`
-          : `Geofence exit — ${name} is ${Math.round(dist)} m from site (network-located; beyond ${c.geofence_radius_m} m radius + ±${Math.round(acc)} m accuracy)`,
-        ...at, value: Math.round(dist) });
+  // ---- geofence: accuracy-adjusted fence + plausibility + N-reading confirm ----
+  // Rewritten 22 Nov 2026 to stop single-reading false alarms (a lone bad network
+  // estimate used to raise immediately). The accuracy-adjusted fence is UNCHANGED;
+  // what's new is (a) a plausibility filter and (b) requiring N consecutive outside
+  // readings. Per-device streak (geoOutCount / geoOutSince / geoRaised) and the last
+  // accepted position (geoLast) are seeded from, and persisted to, the device row by
+  // store.js, so they survive a restart. `geoDirty` tells store.js to write back.
+  state.geoDirty = false;
+  if (c.geofence_enabled) {
+    // SOURCE: GPS = a valid satellite fix (parse: fix flag 'A'); otherwise a NETWORK
+    // estimate whose sub-type (wifi+lbs / wifi / lbs) is in t.locSource. Unwired is
+    // too coarse to fence on at all.
+    const isGps = t.fixValid === true;
+    const source = isGps ? "GPS" : (t.locSource || "network");
+    const trusted = String(t.geoProvider || "").toLowerCase() !== "unwired";
+
+    // SKIP (neither increment nor reset): no usable position (null or 0,0 — parse
+    // already nulls those), or an untrusted Unwired estimate. The reading is still
+    // stored as a heartbeat elsewhere; it just doesn't touch the geofence streak.
+    if (hasPos && trusted) {
+      dist = haversineMeters(Number(site.lat), Number(site.lng), at.lat, at.lng);
+      const acc = (t.accuracy && t.accuracy > 0) ? t.accuracy : 0;
+      // Accuracy-adjusted fence (UNCHANGED): GPS uses the configured radius; a
+      // network fix uses at least the network floor; "outside" only when beyond that
+      // PLUS the fix's ± accuracy.
+      const effRadius = isGps
+        ? c.geofence_radius_m
+        : Math.max(c.geofence_radius_m, c.geofence_network_floor_m);
+      const outside = dist > (effRadius + acc);
+
+      // PLAUSIBILITY: reject a reading whose implied speed from the last accepted
+      // position exceeds the cap — a bad estimate (the 92 km LBS jump), not travel.
+      // A GPS fix BYPASSES this (authoritative), so a real GPS recovery to the site
+      // is never thrown out, and the device can't get stuck on a bad last position.
+      let implausible = false;
+      const last = state.geoLast;
+      if (!isGps && last && last.lat != null && last.at) {
+        const jumpM = haversineMeters(last.lat, last.lng, at.lat, at.lng);
+        const dtH = Math.max(1000, Date.now() - last.at) / 3600000;
+        if ((jumpM / 1000) / dtH > c.geofence_max_speed_kph) implausible = true;
+      }
+
+      if (!implausible) {
+        // ACCEPTED reading → it is the new last-accepted position, and state.breached
+        // tracks the raw outside check (unchanged input to the Critical-Motion gate).
+        state.geoLast = { lat: at.lat, lng: at.lng, at: Date.now() };
+        state.breached = outside;
+        state.geoDirty = true;
+
+        if (!outside) {
+          // Inside the adjusted fence → reset the streak (a GPS inside is included:
+          // it always resets, even after network readings said outside).
+          if (state.geoOutCount || state.geoRaised || state.geoOutSince) {
+            state.geoOutCount = 0; state.geoOutSince = null; state.geoRaised = false;
+          }
+        } else if (!state.geoRaised) {
+          // Outside, no alarm open yet → advance the streak.
+          state.geoOutCount = (state.geoOutCount || 0) + 1;
+          if (state.geoOutCount === 1) state.geoOutSince = new Date().toISOString();
+          if (state.geoOutCount >= c.geofence_confirm_count) {
+            state.geoRaised = true;
+            alarms.push({ type: ALARM_TYPES.GEOFENCE_EXIT, severity: "warning",
+              message: `Geofence exit — ${name} is ${Math.round(dist)} m from site (${source})`,
+              ...at, value: Math.round(dist),
+              geoSource: source, geoAccuracy: Math.round(acc), geoSince: state.geoOutSince,
+              geoOutCount: state.geoOutCount });
+          }
+        }
+        // Outside while an alarm is already open: do nothing — no duplicate, and the
+        // streak is left as-is. (insertLiveAlarm also won't open a second one.)
+      }
     }
   }
-  // if there's no position at all, keep the previous breached state.
+  // Skipped/implausible readings, and readings with no position, leave the geofence
+  // streak and last-accepted position untouched (and the previous breached state).
 
   // ---- MEMS window ----
   const dyn = t.mems && t.mems.valid ? t.mems.dynamic : null;   // NET vector = |√(x²+y²+z²) − 1000| mg
@@ -236,16 +332,79 @@ export function evaluate(t, device, site, state = {}) {
       ...at, value: t.status?.word || `${dyn}mg` });
   }
 
-  // ---- battery: Critical Low (≤ critical %) is HIGH; Low Battery (≤ %) is MEDIUM
-  //      (per contract — neither is a Critical-tier alarm). ----
-  if (t.battery != null && t.battery <= c.critical_battery_pct) {
-    alarms.push({ type: ALARM_TYPES.CRITICAL_LOW_BATTERY, severity: "warning",
-      message: `Critical low battery — ${name} at ${t.battery}% (critical ≤ ${c.critical_battery_pct}%)`,
-      ...at, value: t.battery });
-  } else if (t.battery != null && t.battery <= c.low_battery_pct) {
-    alarms.push({ type: ALARM_TYPES.LOW_BATTERY, severity: "info",
-      message: `Low battery — ${name} at ${t.battery}% (threshold ${c.low_battery_pct}%)`,
-      ...at, value: t.battery });
+  // ---- battery: TWO-READING confirmation (agreed 19 Nov 2026) --------------
+  // A battery alarm is NEVER raised on a single reading. The first reading below
+  // the Low threshold only marks the device "pending confirmation"; the alarm is
+  // raised on the NEXT reading that is still low, and its SEVERITY comes from that
+  // second (confirming) reading — so Low→Critical raises Critical and Critical→Low
+  // raises Low. A reading back at/above the Low threshold clears the pending flag
+  // and any raised alarm (store.js does the clearing). Thresholds are STRICT:
+  // exactly low% is normal, exactly critical% is Low (not Critical).
+  //
+  // state.battPending ({ since, pct }) is seeded from, and persisted back to, the
+  // device row by store.js, so the two readings survive a process restart in the
+  // 12–24 h gap between them. A pending older than the offline window is treated
+  // as stale: the device went silent (its own Offline rule applies), so a low
+  // reading on return is a fresh FIRST reading, not a day-late confirmation.
+  // state.battRaised ('low' | 'critical' | null) tracks what is currently raised.
+  if (t.battery != null && Number.isFinite(Number(t.battery))) {
+    const pct = Number(t.battery);
+    const LOW = c.low_battery_pct, CRIT = c.critical_battery_pct;
+    const lvl = pct >= LOW ? "normal" : (pct < CRIT ? "critical" : "low");
+
+    // The confirming reading must be a LATER scheduled report, so it has to come at
+    // least minGap after the first low reading (and still within the offline
+    // window — a longer gap means the device went silent and its Offline rule took
+    // over, so a low reading on return is a fresh first reading).
+    const minGapMs = Math.max(BATT_CONFIRM_MIN_FLOOR_SEC, BATT_CONFIRM_MIN_FRACTION * c.wake_interval_sec) * 1000;
+    const staleMs = (c.offline_hours * 3600 + OFFLINE_GRACE_SEC) * 1000;
+    const p = state.battPending;
+    const gap = (p && p.since) ? (Date.now() - Date.parse(p.since)) : null;
+    const pendingAlive = gap != null && gap <= staleMs;      // first reading still counts
+    const confirmReady = pendingAlive && gap >= minGapMs;    // …and enough time has passed
+
+    if (lvl === "normal") {
+      // Back to normal: drop the pending flag, and clear any raised alarm.
+      state.battPending = null;
+      if (state.battRaised) { state.battClearNormal = true; state.battRaised = null; }
+    } else if (state.battRaised === "critical") {
+      // Already at the top level; a still-low reading never downgrades it. Only a
+      // normal reading (above) clears it.
+      state.battPending = null;
+    } else if (state.battRaised === "low") {
+      // A confirmed-low battery that crosses below the critical threshold is
+      // surfaced immediately as Critical, superseding the open Low.
+      if (lvl === "critical") {
+        alarms.push({ type: ALARM_TYPES.CRITICAL_LOW_BATTERY, severity: "warning",
+          message: `Critical low battery — ${name} at ${pct}% (critical < ${CRIT}%)`,
+          ...at, value: pct });
+        state.battSupersede = ALARM_TYPES.LOW_BATTERY;
+        state.battRaised = "critical";
+      }
+      state.battPending = null;
+    } else if (confirmReady) {
+      // The NEXT scheduled report is still low → confirm and raise at THIS
+      // reading's level (so Low→Critical raises Critical, Critical→Low raises Low).
+      if (lvl === "critical") {
+        alarms.push({ type: ALARM_TYPES.CRITICAL_LOW_BATTERY, severity: "warning",
+          message: `Critical low battery — ${name} at ${pct}% (critical < ${CRIT}%, confirmed on 2nd report)`,
+          ...at, value: pct });
+      } else {
+        alarms.push({ type: ALARM_TYPES.LOW_BATTERY, severity: "info",
+          message: `Low battery — ${name} at ${pct}% (low < ${LOW}%, confirmed on 2nd report)`,
+          ...at, value: pct });
+      }
+      state.battRaised = lvl;
+      state.battPending = null;
+    } else if (pendingAlive) {
+      // Still low, but too soon to be the next scheduled report (an event packet or
+      // an early extra report in the same window) → keep waiting on the SAME
+      // pending clock. Do not reset it, do not raise.
+    } else {
+      // No pending, or a stale one after a long silence → this is a fresh FIRST low
+      // reading. The next LATER report confirms it.
+      state.battPending = { since: new Date().toISOString(), pct };
+    }
   }
 
   // ---- high temperature (enclosure °C from the MEMS tail; sensor is independent

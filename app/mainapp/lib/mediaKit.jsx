@@ -29,11 +29,13 @@ function locLabel(p) {
 }
 
 // ---------- one photo tile ----------
-function PhotoTile({ p }) {
+const TILE_BOX = {
+  display: "block", position: "relative", borderRadius: 10, overflow: "hidden",
+  border: "1px solid #e2e8f0", background: "#f1f5f9",
+};
+function TileInner({ p, selectable, selected }) {
   return (
-    <a href={mediaUrl(p.id)} target="_blank" rel="noreferrer"
-       style={{ display: "block", position: "relative", borderRadius: 10, overflow: "hidden", border: "1px solid #e2e8f0", background: "#f1f5f9" }}
-       title={`${p.device_id || p.site_name || "photo"} · ${fmtWhen(p.taken_at)}`}>
+    <>
       <img src={mediaUrl(p.id)} alt={p.photo_type || "photo"} loading="lazy"
            style={{ width: "100%", height: 130, objectFit: "cover", display: "block" }} />
       <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "6px 8px",
@@ -45,11 +47,36 @@ function PhotoTile({ p }) {
           {p.status ? ` · ${p.status}` : ""}{p.imprinted ? " · stamped" : ""}
         </div>
       </div>
+      {selectable ? (
+        <div style={{ position: "absolute", top: 6, left: 6, width: 22, height: 22, borderRadius: 6,
+                      display: "flex", alignItems: "center", justifyContent: "center",
+                      background: selected ? "#7C3AED" : "rgba(255,255,255,.92)",
+                      border: `2px solid ${selected ? "#7C3AED" : "#fff"}`, boxShadow: "0 1px 3px rgba(0,0,0,.35)" }}>
+          {selected ? <i className="ti ti-check" style={{ color: "#fff", fontSize: 13 }} /> : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+function PhotoTile({ p, selectable, selected, onToggle }) {
+  if (selectable) {
+    return (
+      <div onClick={() => onToggle(p.id)}
+           style={{ ...TILE_BOX, cursor: "pointer", outline: selected ? "3px solid #7C3AED" : "none", outlineOffset: -1 }}
+           title="Click to select">
+        <TileInner p={p} selectable selected={selected} />
+      </div>
+    );
+  }
+  return (
+    <a href={mediaUrl(p.id)} target="_blank" rel="noreferrer" style={TILE_BOX}
+       title={`${p.device_id || p.site_name || "photo"} · ${fmtWhen(p.taken_at)}`}>
+      <TileInner p={p} />
     </a>
   );
 }
 
-function Group({ title, tint, photos }) {
+function Group({ title, tint, photos, selectable, selectedIds, onToggle }) {
   if (!photos.length) return null;
   return (
     <div style={{ marginBottom: 16 }}>
@@ -59,16 +86,38 @@ function Group({ title, tint, photos }) {
         <span style={{ fontSize: 11, color: "#94a3b8" }}>{photos.length}</span>
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(150px,1fr))", gap: 10 }}>
-        {photos.map((p) => <PhotoTile key={p.id} p={p} />)}
+        {photos.map((p) => (
+          <PhotoTile key={p.id} p={p}
+                     selectable={selectable}
+                     selected={!!selectedIds && selectedIds.has(p.id)}
+                     onToggle={onToggle} />
+        ))}
       </div>
     </div>
   );
 }
 
+const fmtBytes = (n) => {
+  const b = Number(n) || 0;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+  return `${b} B`;
+};
+
 // Photo galleries, grouped by stage. Pass exactly one of siteId (numeric) or
 // deviceId (human device_id). deviceId leads with "Device installation".
+//
+// Admins get a Select mode: tick multiple photos and delete them to free server
+// space. The delete is ADMIN-ONLY and enforced server-side (DELETE
+// /api/mainapp/media); the button below is just the gate's UI.
 export function PhotoGallery({ siteId, deviceId, title = "Photos" }) {
   const [photos, setPhotos] = useState(null); // null = loading
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState(null); // {text, bad}
+
   useEffect(() => {
     const qs = deviceId != null ? `device_id=${encodeURIComponent(deviceId)}`
              : siteId != null ? `site_id=${encodeURIComponent(siteId)}` : null;
@@ -80,6 +129,20 @@ export function PhotoGallery({ siteId, deviceId, title = "Photos" }) {
       .catch(() => { if (alive) setPhotos([]); });
     return () => { alive = false; };
   }, [siteId, deviceId]);
+
+  // Is the signed-in user an admin? Decides whether the Select/Delete UI shows.
+  // Server-side is the real gate; this just hides a control that would 403.
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/auth/me", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        const role = d?.user?.role || d?.role;
+        if (alive) setIsAdmin(role === "admin" || role === "superadmin");
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
 
   const byType = (t) => (photos || []).filter((p) => String(p.photo_type || "") === t)
     .sort((a, b) => new Date(b.taken_at || 0) - new Date(a.taken_at || 0)); // taken_at, NOT created_at
@@ -93,19 +156,95 @@ export function PhotoGallery({ siteId, deviceId, title = "Photos" }) {
     : [["Before works", "#0EA5E9"], ["Device installation", "#7C3AED"], ["After works", "#059669"]];
 
   const total = (photos || []).length;
+  const allIds = (photos || []).map((p) => p.id);
+
+  function toggle(id) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+  function exitSelect() { setSelectMode(false); setSelected(new Set()); }
+
+  async function doDelete() {
+    const ids = [...selected];
+    if (!ids.length) return;
+    if (!window.confirm(
+      `Delete ${ids.length} photo${ids.length === 1 ? "" : "s"} permanently? ` +
+      `This frees server space and cannot be undone.`
+    )) return;
+    setBusy(true); setNote(null);
+    try {
+      const res = await fetch("/api/mainapp/media", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { setNote({ text: d.error || "Delete failed", bad: true }); setBusy(false); return; }
+      const goneSet = new Set(ids);
+      setPhotos((prev) => (prev || []).filter((p) => !goneSet.has(p.id)));
+      setSelected(new Set());
+      setSelectMode(false);
+      setNote({ text: `Deleted ${d.deleted} photo${d.deleted === 1 ? "" : "s"} · freed ${fmtBytes(d.freedBytes)}`, bad: false });
+    } catch {
+      setNote({ text: "Network error — nothing was deleted", bad: true });
+    }
+    setBusy(false);
+  }
+
+  const btn = (bg, color, border) => ({
+    background: bg, color, border: `1px solid ${border}`, borderRadius: 8,
+    padding: "5px 11px", fontSize: 12, fontWeight: 700, cursor: "pointer",
+  });
+
   return (
     <div style={{ border: "1px solid #eef2f7", borderRadius: 12, padding: 16, background: "#fff", marginBottom: 14 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 9, marginBottom: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 9, marginBottom: 12, flexWrap: "wrap" }}>
         <span style={{ display: "inline-flex", width: 27, height: 27, borderRadius: 8, background: "#EDE9FE", color: "#7C3AED", alignItems: "center", justifyContent: "center" }}><i className="ti ti-camera" /></span>
         <span style={{ fontSize: 14.5, fontWeight: 700, color: "#0f274a" }}>{title}</span>
         <span style={{ fontSize: 11, fontWeight: 800, color: "#64748b", background: "#f1f5f9", borderRadius: 999, padding: "2px 9px" }}>{total}</span>
+
+        {/* Admin housekeeping: multi-select delete to free space. */}
+        {isAdmin && total > 0 ? (
+          <span style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center" }}>
+            {!selectMode ? (
+              <button type="button" style={btn("#fff", "#475569", "#cbd5e1")} onClick={() => setSelectMode(true)}>
+                <i className="ti ti-checkbox" style={{ marginRight: 5 }} />Select
+              </button>
+            ) : (
+              <>
+                <span style={{ fontSize: 12, color: "#64748b", fontWeight: 700 }}>{selected.size} selected</span>
+                <button type="button" style={btn("#fff", "#475569", "#cbd5e1")}
+                        onClick={() => setSelected(selected.size === allIds.length ? new Set() : new Set(allIds))}>
+                  {selected.size === allIds.length ? "Clear all" : "Select all"}
+                </button>
+                <button type="button" disabled={busy || selected.size === 0}
+                        style={{ ...btn(selected.size ? "#DC2626" : "#FCA5A5", "#fff", selected.size ? "#DC2626" : "#FCA5A5"), cursor: selected.size && !busy ? "pointer" : "not-allowed" }}
+                        onClick={doDelete}>
+                  <i className="ti ti-trash" style={{ marginRight: 5 }} />{busy ? "Deleting…" : `Delete${selected.size ? ` (${selected.size})` : ""}`}
+                </button>
+                <button type="button" style={btn("#fff", "#475569", "#cbd5e1")} onClick={exitSelect} disabled={busy}>Cancel</button>
+              </>
+            )}
+          </span>
+        ) : null}
       </div>
+
+      {note ? (
+        <div style={{ marginBottom: 12, borderRadius: 8, padding: "8px 11px", fontSize: 12.5,
+                      background: note.bad ? "#FEE2E2" : "#D1FAE5", color: note.bad ? "#991B1B" : "#065F46" }}>
+          {note.text}
+        </div>
+      ) : null}
+
       {photos === null ? <div style={{ color: "#94a3b8", fontSize: 13 }}>Loading photos…</div>
         : total === 0 ? <div style={{ padding: 18, textAlign: "center", color: "#94a3b8", fontSize: 12.5, border: "1px dashed #e2e8f0", borderRadius: 10 }}>No photos yet.</div>
         : (
           <>
-            {order.map(([t, tint]) => <Group key={t} title={t} tint={tint} photos={byType(t)} />)}
-            <Group title="Other" tint="#94a3b8" photos={other} />
+            {order.map(([t, tint]) => <Group key={t} title={t} tint={tint} photos={byType(t)} selectable={selectMode} selectedIds={selected} onToggle={toggle} />)}
+            <Group title="Other" tint="#94a3b8" photos={other} selectable={selectMode} selectedIds={selected} onToggle={toggle} />
           </>
         )}
     </div>

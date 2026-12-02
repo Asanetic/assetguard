@@ -103,6 +103,13 @@ export default function TrackDevice() {
   const [toast, setToast] = useState("");
   const [notFound, setNotFound] = useState(false);
   const [fix, setFix] = useState({ source: null, accuracy: null }); // latest fix source + ± metres
+  // DEAD: the device was armed for incident tracking (a Geofence / Critical Motion
+  // breach) and has since gone silent past the 30-min dead window. When dead we stop
+  // the live "waves", grey the marker and flip the LIVE chip — it revives on the next
+  // packet. deadRef mirrors the state for use inside the map draw callbacks.
+  const [dead, setDead] = useState(false);
+  const [deadSince, setDeadSince] = useState(null);
+  const deadRef = useRef(false);
 
   const mapRef = useRef(null);
   const gmap = useRef(null);
@@ -295,7 +302,19 @@ export default function TrackDevice() {
       try {
         const r = await fetch(`/api/mainapp/track/live?device=${encodeURIComponent(deviceId)}`, { cache: "no-store" });
         if (!r.ok) return;
-        const { pos } = await r.json();
+        const data = await r.json();
+        const pos = data?.pos;
+        // Update DEAD status FIRST — it must change even when no new fix arrived (a
+        // dead device has, by definition, stopped sending fresh positions). On a
+        // transition, redraw so the target's waves drop (or return) and the marker
+        // greys (or un-greys).
+        const isDead = !!data?.dead;
+        if (isDead !== deadRef.current) {
+          deadRef.current = isDead;
+          if (alive) { setDead(isDead); setDeadSince(data?.dead_since || null); }
+          drawWaves();
+          applyDevice();
+        }
         if (!alive || !pos || pos.lat == null || pos.lng == null) return;
         // ignore if the timestamp hasn't advanced (no new packet)
         if (pos.at && lastTelAt.current === pos.at) return;
@@ -428,6 +447,9 @@ export default function TrackDevice() {
     if (!maps || !devMarker.current) return;
     devMarker.current.setPosition(devPos.current);
     devMarker.current.setIcon(targetDeviceIcon(maps, devHeading.current));
+    // Grey the target marker when the device is declared dead (stopped transmitting
+    // during an incident); full opacity while it is live.
+    if (devMarker.current.setOpacity) devMarker.current.setOpacity(deadRef.current ? 0.4 : 1);
     if (trailLine.current) trailLine.current.setPath(trail.current);
     // blue accuracy radius follows the device; sized to the fix's ± metres
     if (accCircle.current) {
@@ -441,7 +463,8 @@ export default function TrackDevice() {
   function drawWaves() {
     if (!waveRef.current) return;
     const pts = [];
-    if (devPos.current) pts.push({ ...devPos.current, color: TARGET }); // target — live transmitting
+    // A DEAD target emits no waves — it has stopped transmitting. Live targets pulse.
+    if (devPos.current && !deadRef.current) pts.push({ ...devPos.current, color: TARGET }); // target — live transmitting
     if (myPos.current) pts.push({ ...myPos.current, color: BLUE });    // my location
     // responders pulse too, each in its own colour
     for (const ent of respMarkers.current.values()) {
@@ -538,8 +561,14 @@ export default function TrackDevice() {
   const siteCode = device?.site_code || "—";
   const battery = device?.battery != null ? `${device.battery}%` : "—";
   // Real geofence status: distance of the device's live position from the SITE
-  // centre vs the device's configured geofence radius.
-  const gfRadius = Number(device?.config?.geofence?.radius_m ?? 100);
+  // centre vs the device's configured geofence radius. Read the SAME field the
+  // alarm engine uses — the FLAT `geofence_radius_m` (default 30 m), with the legacy
+  // nested `geofence.radius_m` only as a fallback. The old code read the nested key
+  // and defaulted to 100 m, so every device showed a 100 m fence regardless of its
+  // real setting.
+  const gfRadius = Number(
+    device?.config?.geofence_radius_m ?? device?.config?.geofence?.radius_m ?? 30
+  );
   const siteCenter = device && device.site_lat != null && device.site_lng != null
     ? { lat: Number(device.site_lat), lng: Number(device.site_lng) } : null;
   const distM = siteCenter && devPos.current ? Math.round(haversine(siteCenter, devPos.current) * 1000) : null;
@@ -548,6 +577,12 @@ export default function TrackDevice() {
   const geoText = outsideM == null ? null
     : geoInside ? `Within its ${gfRadius}m geofence`
     : `${outsideM}m outside its ${gfRadius}m geofence`;
+  // REAL distance of the asset from its site (straight line) — shown on top. This
+  // is the meaningful "how far has it gone" figure, and unlike the responder↔device
+  // distance it is always available (a plain watcher has no location of their own).
+  const awayFromSite = distM == null ? "—"
+    : distM < 1000 ? `${distM} m`
+    : `${(distM / 1000).toFixed(distM < 10000 ? 1 : 0)} km`;
 
   if (notFound) {
     return (
@@ -580,9 +615,17 @@ export default function TrackDevice() {
 
       {!mapErr && device ? (
         <div className={styles.chips}>
-          <span className={styles.chip}><span className={`${styles.dot} ${styles.live}`} />LIVE</span>
+          {dead ? (
+            <span className={styles.chip} style={{ color: "#B91C1C", fontWeight: 800 }} title="No contact during an active incident — the device has stopped transmitting">
+              <span className={styles.dot} style={{ background: "#B91C1C" }} />DEAD · NO SIGNAL
+            </span>
+          ) : (
+            <span className={styles.chip}><span className={`${styles.dot} ${styles.live}`} />LIVE</span>
+          )}
           <span className={styles.chip}><span className={styles.dot} style={{ background: TARGET }} />{device.device_id}</span>
-          <span className={styles.chip}><i className="ti ti-map-pin" style={{ fontSize: 13, color: "#059669" }} />{awayKm} km away</span>
+          <span className={styles.chip} title="Straight-line distance of the device from its site">
+            <i className="ti ti-map-pin" style={{ fontSize: 13, color: geoInside ? "#059669" : "#DC2626" }} />{awayFromSite} from site
+          </span>
           <span className={styles.chip} title={`Fix from ${srcMeta(resolvedSource(fix)).label}${fix.accuracy != null ? ` · ±${fix.accuracy} m accuracy` : ""}`}>
             <i className={`ti ${srcMeta(resolvedSource(fix)).icon}`} style={{ fontSize: 13, color: srcMeta(resolvedSource(fix)).color }} />
             {srcMeta(resolvedSource(fix)).label}{fix.accuracy != null ? ` · ±${fix.accuracy} m` : ""}
@@ -600,6 +643,12 @@ export default function TrackDevice() {
               <div className={styles.popSite}>{siteName} · {siteCode}</div>
             </div>
             <div className={styles.popBody}>
+              {dead ? (
+                <div className={styles.breach} style={{ background: "#FEE2E2", color: "#991B1B" }}>
+                  <i className="ti ti-skull" style={{ fontSize: 14 }} />
+                  Device declared dead — stopped transmitting during the incident{deadSince ? ` (since ${agoText(deadSince)})` : ""}. Last fix {agoText(fixAt)}.
+                </div>
+              ) : null}
               {geoText ? (
                 <div className={styles.breach} style={geoInside ? { background: "#D1FAE5", color: "#065F46" } : undefined}>
                   <i className={`ti ${geoInside ? "ti-shield-check" : "ti-alert-triangle"}`} style={{ fontSize: 14 }} />{geoText}

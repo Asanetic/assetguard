@@ -18,35 +18,28 @@
 // -----------------------------------------------------------------------------
 import { query } from "../s_env/db.js";
 
-// The one audience definition, shared by both queries. $1 = site id, $2 = the
-// site's security_region (may be null).
-const AUDIENCE = `(
-  -- Recipient TYPE: a NOC user or a response/manager user — by the user's OWN
-  -- role, or by their company's purpose tag (noc / response).
-  (
-    u.role = 'noc'
-    OR u.role IN ('field_resp', 'company_mgr', 'asst_mgr')
-    OR u.role LIKE 'sec\\_%'
-    OR EXISTS (SELECT 1 FROM unnest(COALESCE(c.purposes, '{}')) AS pp
-                WHERE lower(pp) IN ('noc', 'response'))
-  )
-  -- …AND tied to THIS site. NOC is NO LONGER global: EVERYONE, NOC included, must
-  -- be ASSIGNED to the site (user_sites) OR have the site's security_region
-  -- EXPLICITLY in their regions. An empty regions list is NOT country-wide here.
-  -- So nobody — not a NOC user, not anyone in a NOC/Response-purpose company — is
-  -- paged for a site outside their assignment/region. (Site visibility still
-  -- treats empty regions as country-wide; the notification audience is
-  -- intentionally stricter than what a user can see.)
-  --
-  -- CONSEQUENCE: a NOC user with no site assignment and no matching region now
-  -- receives NOTHING. NOC users must be assigned to their sites (or given the
-  -- region) to be paged.
-  AND (
+// Tied to THIS site. EVERYONE must be ASSIGNED to the site (user_sites) OR have
+// the site's security_region EXPLICITLY in their regions. An empty regions list
+// is NOT country-wide here, so nobody is paged for a site outside their
+// assignment/region. $1 = site id, $2 = the site's security_region (may be null).
+const TIED = `(
     EXISTS (SELECT 1 FROM user_sites us WHERE us.user_id = u.id AND us.site_id = $1)
     OR ($2::text IS NOT NULL AND EXISTS (
           SELECT 1 FROM unnest(u.regions) AS ur WHERE lower(ur) = lower($2::text)))
-  )
 )`;
+
+// Recipient TYPE: the RESPONSE side only — NOC is excluded from BOTH channels
+// here. NOC users get disturbances by push through their NOC-team membership
+// (alarmPushTokens.nocTeamMemberTokensForRegion), never by text or mail, and
+// never merely for having the 'noc' role. The response side still gets both.
+const TYPE_RESPONSE = `(
+    u.role IN ('field_resp', 'company_mgr', 'asst_mgr')
+    OR u.role LIKE 'sec\\_%'
+    OR EXISTS (SELECT 1 FROM unnest(COALESCE(c.purposes, '{}')) AS pp
+                WHERE lower(pp) = 'response')
+)`;
+
+const AUDIENCE = `(${TYPE_RESPONSE} AND ${TIED})`;
 
 const ROLE_LABEL = `CASE
     WHEN u.role = 'noc'                       THEN 'Monitoring — NOC user'

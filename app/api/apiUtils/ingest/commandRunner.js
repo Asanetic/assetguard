@@ -18,43 +18,37 @@
 // process are picked up within the refresh window.
 // -----------------------------------------------------------------------------
 import {
-  activeJobImeis, getActiveJob, markSent, markAcked, markConfirmed, markFailed,
-  hasOpenCriticalAlarm, sweepStalled, paramSyncForCommand, commandArg,
+  getActiveJob, markSent, markAcked, markConfirmed, markFailed,
+  firmwareHeldByAlarm, sweepStalled, paramSyncForCommand, commandArg,
 } from "../dataControl/deviceCommands.js";
 import { setDeviceStatus } from "../dataControl/devices.js";
 import { getFirmwareConfig } from "../dataControl/appConfig.js";
 import { query } from "../s_env/db.js";
 
-const REFRESH_MS = 20_000;          // how often to re-read the active-IMEI set
-const RESEND_COOLDOWN_MS = 120_000; // don't resend on every data frame; heartbeats always may
+const SWEEP_THROTTLE_MS = 20_000;   // how often onWake kicks the stalled-job sweep
 // A never-acked firmware job is confirmed when the device resumes DATA, but only
 // once the send is at least this old — so a stray data frame right after we put
 // UPGRADE on the wire (before the device reboots into the OTA) can't falsely confirm.
 const FW_CONFIRM_MIN_SEC = 120;
 
 function C() {
-  if (!globalThis.__agCmdRunner) globalThis.__agCmdRunner = { imeis: new Set(), at: 0, refreshing: false };
+  if (!globalThis.__agCmdRunner) globalThis.__agCmdRunner = { imeis: new Set(), at: 0 };
   return globalThis.__agCmdRunner;
 }
 
-async function activeSet() {
+// IMMEDIATE DISPATCH. Every frame checks the device's OWN queue directly (see onWake),
+// so a queued command — even one enqueued by the separate web process — goes out the
+// instant that device's next frame arrives, with no wait for a cache refresh, and each
+// connection does this on its own socket, independently. We keep only a THROTTLED kick
+// of the stalled-job sweep here so it isn't run on every single frame.
+function maybeSweep() {
   const c = C();
-  if (Date.now() - c.at > REFRESH_MS && !c.refreshing) {
-    c.refreshing = true;
-    try {
-      const list = await activeJobImeis();
-      c.imeis = new Set(list.map(String));
-      c.at = Date.now();
-      sweepStalled().catch(() => {});
-    } catch { /* keep the old set on error */ }
-    finally { c.refreshing = false; }
-  }
-  return c.imeis;
+  if (Date.now() - c.at > SWEEP_THROTTLE_MS) { c.at = Date.now(); sweepStalled().catch(() => {}); }
 }
 
-/** Let the web/API side hint that an IMEI just got work, so the listener acts
- *  on the next frame without waiting for the refresh (same-process only). */
-export function noteEnqueued(imei) { try { C().imeis.add(String(imei)); } catch {} }
+/** Back-compat no-op: dispatch is now direct on every frame, so there is no cache to
+ *  prime. Kept so existing callers (e.g. incident escalation) don't break. */
+export function noteEnqueued(imei) { void imei; }
 
 function isData(cmd) { return cmd === "UD" || cmd === "UD2" || cmd === "AL"; }
 
@@ -78,7 +72,9 @@ async function dispatchNext(imei, send) {
   if (!next) { try { C().imeis.delete(String(imei)); } catch {} return; }
   if (next.status !== "pending") return;   // 'sent' already out; 'acked' waits for data
   if (next.kind === "firmware") {
-    try { if (await hasOpenCriticalAlarm(next.device_id_text, imei)) return; }
+    // Held while a real Critical alarm is live — UNLESS the device/site is in
+    // Testing/Maintenance, where firmware is always allowed to send.
+    try { if (await firmwareHeldByAlarm(next.device_id_text, imei, next.device_id)) return; }
     catch { return; }
   }
   const frame = `*HQ,${imei},${next.command}#`;
@@ -93,11 +89,12 @@ async function dispatchNext(imei, send) {
  */
 export async function onWake({ imei, cmd, send }) {
   if (!imei) return;
-  const set = await activeSet();
-  if (!set.has(String(imei))) return;
+  maybeSweep();
+  // Check THIS device's queue directly on every frame — no cached-IMEI gate — so a
+  // freshly-queued command is sent the INSTANT the device's next frame arrives.
   let job;
   try { job = await getActiveJob(imei); } catch { return; }
-  if (!job) { set.delete(String(imei)); return; }
+  if (!job) return;
 
   // Firmware confirmation: the device came back with DATA after acking → success.
   // On confirm, LABEL the device to the latest firmware version (firmware lives on the
@@ -128,13 +125,14 @@ export async function onWake({ imei, cmd, send }) {
 
   // (Re)send while pending or sent-without-reply.
   if (job.status === "pending" || job.status === "sent") {
-    // Firmware only fires when the device has NO open critical alarm.
+    // Firmware only fires when the device has NO open critical alarm — UNLESS the
+    // device/site is in Testing/Maintenance, where it's allowed even with an alarm.
     if (job.kind === "firmware") {
-      try { if (await hasOpenCriticalAlarm(job.device_id_text, imei)) return; } catch { /* if the check fails, don't push firmware */ return; }
+      try { if (await firmwareHeldByAlarm(job.device_id_text, imei, job.device_id)) return; } catch { /* if the check fails, don't push firmware */ return; }
     }
-    // No reply → retry on each wake up to max_attempts (default 3: initial send + 2
-    // retries). Once all attempts are spent with no reply, mark the command failed.
-    if ((job.attempts || 0) >= (job.max_attempts || 3)) {
+    // No reply → RETRY on each DATA STREAM up to max_attempts (default 4: the initial
+    // send + 3 more). Once all attempts are spent with no reply, mark it failed.
+    if ((job.attempts || 0) >= (job.max_attempts || 4)) {
       // Firmware is NEVER early-failed for a missing ack — the device may be mid-OTA,
       // or may update without acking at all. Stop resending and let the 3h sweep
       // (sweepStalled) conclude it from the send time, acked or not.
@@ -150,11 +148,11 @@ export async function onWake({ imei, cmd, send }) {
       }
       return;
     }
-    // Throttle resends: a heartbeat (LK) always may fire; data frames respect a cooldown.
-    if (job.status === "sent" && cmd !== "LK") {
-      const last = job.last_attempt_at ? Date.parse(job.last_attempt_at) : 0;
-      if (Date.now() - last < RESEND_COOLDOWN_MS) return;
-    }
+    // RETRY POLICY: a command is (re)sent ONCE PER DATA STREAM. The INITIAL send goes
+    // out on ANY frame (so the command leaves as soon as the device appears), but a
+    // RESEND of an already-sent command fires ONLY on a data stream (UD/UD2/AL) — not
+    // on a bare keepalive — i.e. "retry whenever the device sends a data stream".
+    if (job.status === "sent" && !isData(cmd)) return;
     const frame = `*HQ,${imei},${job.command}#`;
     let ok = false;
     try { ok = !!send(frame); } catch { ok = false; }
@@ -168,8 +166,8 @@ export async function onWake({ imei, cmd, send }) {
  */
 export async function onReply({ imei, replyText, send }) {
   if (!imei) return;
-  const set = await activeSet();
-  if (!set.has(String(imei))) return;
+  // Look the job up directly — a reply must be matched the instant it arrives,
+  // regardless of any cache.
   let job;
   try { job = await getActiveJob(imei); } catch { return; }
   if (!job || job.status !== "sent") return;

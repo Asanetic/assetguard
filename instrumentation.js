@@ -34,5 +34,23 @@ export async function register() {
     } catch (e) {
       console.error("[instrumentation] could not open device listeners:", e?.message || e);
     }
+    // SELF-HEALING port watchdog runs in the ingest instance (it owns the sockets):
+    // reopens a closed port, resets a wedged one, and alerts superadmins on any action.
+    try {
+      const { ensurePortWatchdog } = await import("./app/api/apiUtils/monitor/portWatchdog.js");
+      ensurePortWatchdog();
+    } catch (e) {
+      console.error("[instrumentation] could not start port watchdog:", e?.message || e);
+    }
+  } else {
+    // INGEST WATCHDOG runs in the WEB process (NOT the ingest instance), so it can
+    // still alert superadmins when the ingest process itself is down / port 9000 is
+    // closed or no device data is flowing. Idempotent per process.
+    try {
+      const { ensureIngestMonitor } = await import("./app/api/apiUtils/monitor/ingestMonitor.js");
+      ensureIngestMonitor();
+    } catch (e) {
+      console.error("[instrumentation] could not start ingest monitor:", e?.message || e);
+    }
   }
 }

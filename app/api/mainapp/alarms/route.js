@@ -23,12 +23,18 @@ export async function GET(request) {
     const org = (await getUserOrg(me.sub).catch(() => null)) || { role: me.role, purposes: [] };
     const perms = alarmPerms({ role: me.role, purposes: org.purposes });
     const { regions, siteIds } = await scopeFilterFor(me);   // region OR list scope
+    // NOC users (security- OR monitoring-company NOC) and admins also see TEST
+    // alarms on the board, so an installation test pops for them — clearly
+    // badged by source='test'. Everyone else's view is unchanged.
+    const purposes = (org.purposes || []).map((x) => String(x).toLowerCase());
+    const seesTests = me.role === "noc" || purposes.includes("noc") || perms.canChooseSide;
     const alarms = await listAlarms({
       priority: searchParams.get("priority") || undefined,
       status: searchParams.get("status") || undefined,
       q: searchParams.get("q") || undefined,
       includeClosed: searchParams.get("scope") === "all",
       test: searchParams.get("test") || undefined,   // exclude (default) | only | all
+      includeTests: seesTests,
       role: me.role,
       restrictCritical: perms.criticalOnly,
       regions, siteIds,

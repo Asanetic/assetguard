@@ -2,6 +2,33 @@
 // Asset alarm access — the alarms landing map + list. Severity (priority) is one
 // of Critical | High | Medium | Low; status is Open | Acknowledged.
 import { query } from "../s_env/db.js";
+import { ensureTestWindowTable } from "./technician.js";
+import { weatherForAlarm } from "../weather/weather.js";
+
+// `details` (JSONB) carries structured extras on an alarm — currently a geofence
+// alarm's { source, accuracy, out_since, out_count }. Added on demand so a server
+// that hasn't run db/alarm_details_column.sql still raises alarms. Cached: one
+// ALTER per process.
+let __alarmDetailsEnsured = null;
+function ensureAlarmDetailsColumn() {
+  if (__alarmDetailsEnsured) return __alarmDetailsEnsured;
+  __alarmDetailsEnsured = query(
+    `ALTER TABLE alarms ADD COLUMN IF NOT EXISTS details JSONB`
+  ).catch((e) => { __alarmDetailsEnsured = null; throw e; });
+  return __alarmDetailsEnsured;
+}
+
+// A test alarm is visible to the NOC board ONLY while the device is in its live
+// test window — i.e. the technician is actively running the test (after settle)
+// and the app is polling test-alarm, which refreshes device_test_window. So the
+// test pops on the board at the same moment the app sees it, and fitting/settle
+// test alarms never leak onto the board. `alarms.` qualified so it works whether
+// the query aliases the table or not (listAlarms + alarmCounts both use `alarms`).
+const TEST_IN_WINDOW = `(alarms.source = 'test' AND EXISTS (
+  SELECT 1 FROM device_test_window w
+   WHERE w.device_id = alarms.device_id
+     AND w.polled_at > now() - interval '45 seconds'
+     AND alarms.created_at >= w.since))`;
 
 // ---- visibility ------------------------------------------------------------
 // SECURITY-side users (security company + security personnel) may see ONLY
@@ -37,21 +64,43 @@ function siteScopeSql(siteIds, params) {
                      AND d.site_id = ANY($${n}::bigint[]))`;
 }
 
-export async function listAlarms({ priority, q, status, includeClosed = false, role, restrictCritical, test = "exclude", regions, siteIds } = {}) {
+export async function listAlarms({ priority, q, status, includeClosed = false, role, restrictCritical, test = "exclude", includeTests = false, regions, siteIds } = {}) {
   const where = [];
   const params = [];
-  // Test alarms (drills) are hidden by default; test:"only" shows just them, "all" shows both.
-  if (test === "only") where.push(`source = 'test'`);
-  else if (test !== "all") where.push(`source IS DISTINCT FROM 'test'`);
+  // The NOC auto-surfacing (includeTests) references device_test_window — make
+  // sure it exists so the EXISTS clause never errors the board.
+  if (includeTests) { try { await ensureTestWindowTable(); } catch {} }
+  const restrict = restrictCritical != null ? restrictCritical : criticalOnly(role);
+  const prioOk = priority && priority !== "All" && priority !== "All priorities";
+  // Test-alarm visibility:
+  //  • test="only"  → the Tests tab: only test rows, unwindowed.
+  //  • test="all"   → All Alarms with tests: real + ALL test rows, unwindowed.
+  //  • includeTests → the NOC board: real rows, plus test rows ONLY while the
+  //                   device is in its LIVE test window (after settle). So a test
+  //                   pops at the same time as the app, and fitting/settle test
+  //                   alarms stay blocked from the board.
+  //  • else         → hide tests (the default control-room view).
+  if (test === "only") {
+    where.push(`source = 'test'`);
+  } else if (test === "all") {
+    if (restrict) where.push(`(priority = 'Critical' OR source = 'test')`);
+    else if (prioOk) { params.push(priority); where.push(`priority = $${params.length}`); }
+  } else if (includeTests) {
+    if (restrict) {
+      where.push(`((priority = 'Critical' AND source IS DISTINCT FROM 'test') OR ${TEST_IN_WINDOW})`);
+    } else {
+      where.push(`(source IS DISTINCT FROM 'test' OR ${TEST_IN_WINDOW})`);
+      if (prioOk) { params.push(priority); where.push(`(${TEST_IN_WINDOW} OR priority = $${params.length})`); }
+    }
+  } else {
+    where.push(`source IS DISTINCT FROM 'test'`);
+    if (restrict) where.push(`priority = 'Critical'`);
+    else if (prioOk) { params.push(priority); where.push(`priority = $${params.length}`); }
+  }
   const rsql = regionScopeSql(regions, params);
   if (rsql) where.push(rsql);
   const ssql = siteScopeSql(siteIds, params);
   if (ssql) where.push(ssql);
-  // A restricted (security-side) user is forced to Critical regardless of the
-  // requested priority filter — they can't widen their own view.
-  const restrict = restrictCritical != null ? restrictCritical : criticalOnly(role);
-  const effPriority = restrict ? "Critical" : priority;
-  if (effPriority && effPriority !== "All" && effPriority !== "All priorities") { params.push(effPriority); where.push(`priority = $${params.length}`); }
   if (status && status !== "All" && status !== "All statuses") { params.push(status); where.push(`status = $${params.length}`); }
   else if (!includeClosed) where.push(`status <> 'Closed'`); // the map + landing show active alarms only
   if (q && q.trim()) {
@@ -108,14 +157,25 @@ export async function alarmCounts(role, restrictCritical, regions, siteIds) {
     bySeverity[r.priority] = (bySeverity[r.priority] || 0) + r.n;
     if (r.status === "Open") { open += r.n; if (r.priority === "Critical") criticalOpen += r.n; }
   });
+  // Open TEST alarms in the same scope — reported separately so the UI can show a
+  // distinct "installation test" indicator that never mixes with the real totals.
+  // Gated by the LIVE test window: this count drives the NOC red bar + siren, so it
+  // must only be non-zero while the technician is actively running the test (after
+  // settle). Fitting/settle test alarms, and tests whose poll has gone quiet, don't
+  // ring here. (Reuses the same scoped params as the counts query above.)
+  try { await ensureTestWindowTable(); } catch {}
+  const { rows: trows } = await query(
+    `SELECT COUNT(*)::int AS n FROM alarms
+      WHERE status <> 'Closed'${scope} AND ${TEST_IN_WINDOW}`, cp);
+  const openTests = trows[0]?.n || 0;
   const restrict = restrictCritical != null ? restrictCritical : criticalOnly(role);
   // Restricted users only ever see Critical — zero the other tiers and report the
   // open count as the critical-open count (so their badge/speaker match their view).
   if (restrict) {
     return { bySeverity: { Critical: bySeverity.Critical, High: 0, Medium: 0, Low: 0 },
-             closed: 0, open: criticalOpen, criticalOpen };
+             closed: 0, open: criticalOpen, criticalOpen, openTests };
   }
-  return { bySeverity, closed, open, criticalOpen };
+  return { bySeverity, closed, open, criticalOpen, openTests };
 }
 
 // ---- Live alarms raised by the ingest alarm engine -------------------------
@@ -124,7 +184,7 @@ export async function alarmCounts(role, restrictCritical, regions, siteIds) {
 const LIVE_META = {
   DISTURBANCE:          { priority: "Critical", name: (v) => `Disturbance${v ? ` — ${v}` : ""}` },
   DISTURBANCE_TECH:     { priority: "Low",      name: () => `Disturbance — tech on site` },
-  GEOFENCE_EXIT:        { priority: "Critical", name: (v) => `Geofence Violation — ${v} m from site` },
+  GEOFENCE_EXIT:        { priority: "Critical", name: (v, o) => `Geofence Violation — ${v} m from site${o?.geoSource ? ` (${o.geoSource})` : ""}` },
   CRITICAL_MOTION:      { priority: "Critical", name: (v, ctx) => `Critical Motion — ${v}${ctx?.road ? ` on ${ctx.road}` : ""}` },
   CRITICAL_LOW_BATTERY: { priority: "High",     name: (v) => `Critical Low Battery — ${v}%` },
   LOW_BATTERY:          { priority: "Medium",   name: (v) => `Low Battery — ${v}%` },
@@ -168,11 +228,20 @@ function raised(row) {
     import("../notify/alarmPush.js")
       .then((m) => m.pushAlarmRaised(row, {}))
       .catch((e) => console.error("[push] hook:", e?.message || e));
+    // A real CRITICAL alarm (Disturbance / Geofence / Critical Motion — the only
+    // Critical-tier types) flips the device to "Active Incident" IF it is currently
+    // Live: it's an active, still-reporting device with an open critical event, NOT
+    // dead. It reverts to Live when the last critical alarm closes (closeAlarmFull).
+    if (row.priority === "Critical" && row.source !== "test") {
+      import("./devices.js")
+        .then((m) => m.setDeviceActiveIncident(row.device_id, row.serial))
+        .catch((e) => console.error("[status] active-incident set:", e?.message || e));
+    }
   }
   return row || null;
 }
 
-export async function insertLiveAlarm({ alarmType, value, deviceIdText, site, serial, lat, lng, road, at, incidentSince, source = "device" }) {
+export async function insertLiveAlarm({ alarmType, value, deviceIdText, site, serial, lat, lng, road, at, incidentSince, source = "device", details = null }) {
   // 'test' marks a TEST ALARM — raised by a drill, or by any device at a site
   // with an open technician job. The rest of the platform already understands
   // it: listAlarms hides these from the control room unless asked, the KPI
@@ -195,7 +264,7 @@ export async function insertLiveAlarm({ alarmType, value, deviceIdText, site, se
   // The suffix and the tier are the platform's existing convention for a test —
   // kept identical so nothing downstream has to learn a second shape.
   const TEST_SUFFIX = " – test";
-  const baseName = meta.name(value, { road });
+  const baseName = meta.name(value, { road, geoSource: details?.source });
   const name = src === "test" && !baseName.includes(TEST_SUFFIX.trim())
     ? `${baseName}${TEST_SUFFIX}`
     : baseName;
@@ -339,30 +408,48 @@ export async function insertLiveAlarm({ alarmType, value, deviceIdText, site, se
 
   // ---- insert (COALESCE generates a new incident id when none was attached) --
   const NEWINC = "'INC-' || to_char(now(), 'YYYY') || '-' || nextval('alarms_incident_seq')";
+
+  // WEATHER TAG: CRITICAL-tier alarms only (geofence, critical motion, raised
+  // disturbance). Append the rain at the alarm's coordinate to the name
+  // ("… [Heavy rain]" / "[Thunderstorm]") and keep the three-provider comparison
+  // in details.weather. Reached only AFTER the de-dupe above, so a de-duped alarm
+  // costs no lookup. Best-effort and time-boxed — a slow/absent weather service
+  // just leaves the alarm un-tagged, never delaying it beyond its own timeout.
+  let finalName = name;
+  let finalDetails = details;
+  if (priority === "Critical" && lat != null && lng != null) {
+    try {
+      const wx = await weatherForAlarm(lat, lng);
+      if (wx && wx.tag) finalName = `${name} ${wx.tag}`;
+      if (wx && wx.weather) finalDetails = { ...(details || {}), weather: wx.weather };
+    } catch (e) { console.error("[insertLiveAlarm] weather:", e?.message || e); }
+  }
+  const detailsJson = finalDetails ? JSON.stringify(finalDetails) : null;
+  try { await ensureAlarmDetailsColumn(); } catch {}
   try {
     const { rows } = await query(
       // created_at = SERVER time (now()), NOT the device clock. GL trackers often
       // report a wrong/off clock; using it made the raise sort AFTER its own ack/
       // close in the lifecycle log. Server time keeps every lifecycle event on one
       // accurate clock so they read top→bottom in true order. (`at` no longer used.)
-      `INSERT INTO alarms (id, name, priority, device_id, site, serial, status, lat, lng, alarm_type, source, road, created_at, incident_id)
+      `INSERT INTO alarms (id, name, priority, device_id, site, serial, status, lat, lng, alarm_type, source, road, created_at, incident_id, details)
          SELECT 'ALM-' || to_char(now(), 'YYYY') || '-' || nextval('alarms_live_seq'),
                 $1, $2, $3, $4, $5, 'Open', $6, $7, $8, $11, $9, now(),
-                COALESCE($10::text, ${NEWINC})
+                COALESCE($10::text, ${NEWINC}), $12::jsonb
        RETURNING *`,
-      [name, priority, deviceIdText || null, site || null, serial || null,
-       lat ?? null, lng ?? null, alarmType, road ?? null, incidentId, src]
+      [finalName, priority, deviceIdText || null, site || null, serial || null,
+       lat ?? null, lng ?? null, alarmType, road ?? null, incidentId, src, detailsJson]
     );
     return raised(rows[0]);
   } catch {
     const { rows } = await query(
-      `INSERT INTO alarms (id, name, priority, device_id, site, serial, status, lat, lng, alarm_type, source, created_at, incident_id)
+      `INSERT INTO alarms (id, name, priority, device_id, site, serial, status, lat, lng, alarm_type, source, created_at, incident_id, details)
          SELECT 'ALM-' || to_char(now(), 'YYYY') || '-' || nextval('alarms_live_seq'),
                 $1, $2, $3, $4, $5, 'Open', $6, $7, $8, $10, now(),
-                COALESCE($9::text, ${NEWINC})
+                COALESCE($9::text, ${NEWINC}), $11::jsonb
        RETURNING *`,
-      [name, priority, deviceIdText || null, site || null, serial || null,
-       lat ?? null, lng ?? null, alarmType, incidentId, src]
+      [finalName, priority, deviceIdText || null, site || null, serial || null,
+       lat ?? null, lng ?? null, alarmType, incidentId, src, detailsJson]
     );
     return raised(rows[0]);
   }
@@ -780,22 +867,17 @@ export async function acknowledgeSide(id, side, { by, finding, note } = {}) {
     [id, by || null, finding || null, note || null]
   );
   const alarm = rows[0] || null;
-  // RULE: an acknowledged (not-yet-closed) CRITICAL alarm parks its device INACTIVE.
-  // That rolls up to the site — if every device at the site is Inactive, the site
-  // reads Inactive too (recomputeSitesForDevices). Won't clobber a manual Testing/
-  // Maintenance state. Reverted on close (closeAlarmFull). Scoped to Critical so
-  // acking a Low-Battery/Low-Data warning doesn't deactivate a device.
+  // An acknowledged (still-open) CRITICAL alarm means the device is in an ACTIVE
+  // INCIDENT — a live, reporting device being handled, NOT dead. Ensure the status
+  // reflects that (no-op if it is already Active Incident, or if a human parked it in
+  // a manual state like Testing / Maintenance / In Custody / Inactive). It reverts to
+  // Live when the alarm is closed (closeAlarmFull). "Inactive" now means DEAD/powered
+  // off, so an ack no longer parks a device there.
   if (alarm && alarm.priority === "Critical" && String(alarm.status || "").toLowerCase() === "acknowledged") {
     try {
-      const up = await query(
-        `UPDATE devices SET status = 'Inactive'
-          WHERE (device_id = $1 OR imei = $2)
-            AND lower(coalesce(status,'')) NOT IN ('inactive','testing','maintenance')
-          RETURNING id`,
-        [alarm.device_id, alarm.serial]
-      );
-      if (up.rows[0]) { try { const { recomputeSitesForDevices } = await import("./sites.js"); await recomputeSitesForDevices([up.rows[0].id]); } catch {} }
-    } catch (e) { console.error("[acknowledgeSide] set-inactive:", e?.message || e); }
+      const { setDeviceActiveIncident } = await import("./devices.js");
+      await setDeviceActiveIncident(alarm.device_id, alarm.serial);
+    } catch (e) { console.error("[acknowledgeSide] active-incident:", e?.message || e); }
   }
   return alarm;
 }
@@ -810,24 +892,15 @@ export async function closeAlarmFull(id, { by, outcome, note, photos } = {}) {
     [id, by || null, out, note || null, JSON.stringify(Array.isArray(photos) ? photos : [])]
   );
   const alarm = rows[0] || null;
-  // Closing revives a device parked Inactive by an acknowledged Critical alarm —
-  // but only if NO other acknowledged Critical alarm for it is still open. Back to
-  // Live; the offline sweep / next report corrects it to Offline if it's silent.
+  // Closing the last open Critical alarm reverts an "Active Incident" device back to
+  // Live (it was a live, reporting device with an open critical event). A device that
+  // is Inactive (DEAD, or powered off) stays put — those are sticky and a human
+  // reinstates them — and In Custody / Testing / Maintenance are left alone too.
   if (alarm) {
     try {
-      const rev = await query(
-        `UPDATE devices d SET status = 'Live'
-          WHERE (d.device_id = $1 OR d.imei = $2)
-            AND lower(coalesce(d.status,'')) = 'inactive'
-            AND NOT EXISTS (
-              SELECT 1 FROM alarms a
-               WHERE (a.device_id = $1 OR a.serial = $2)
-                 AND a.status = 'Acknowledged' AND a.priority = 'Critical' AND a.source <> 'test')
-          RETURNING id`,
-        [alarm.device_id, alarm.serial]
-      );
-      if (rev.rows[0]) { try { const { recomputeSitesForDevices } = await import("./sites.js"); await recomputeSitesForDevices([rev.rows[0].id]); } catch {} }
-    } catch (e) { console.error("[closeAlarmFull] revive:", e?.message || e); }
+      const { revertActiveIncidentIfResolved } = await import("./devices.js");
+      await revertActiveIncidentIfResolved(alarm.device_id, alarm.serial);
+    } catch (e) { console.error("[closeAlarmFull] active-incident revert:", e?.message || e); }
   }
   return alarm;
 }

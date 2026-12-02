@@ -14,11 +14,13 @@ import { fetchMapsConfig, loadGoogleMaps, devicePinIcon, deviceStatusColor } fro
 import PhotoGallery from "../../../lib/PhotoGallery.jsx";
 import TechActivity from "../../../lib/TechActivity.jsx";
 
-const STATUSES = ["Live", "Offline", "Testing", "Inactive", "Maintenance"];
+const STATUSES = ["Live", "Active Incident", "Offline", "Testing", "Inactive", "Maintenance", "In Custody"];
 const STATUS_PILL = {
   Live: ["#D1FAE5", "#065F46", "#10B981"], Offline: ["#FEE2E2", "#991B1B", "#EF4444"],
   Testing: ["#FEF3C7", "#92400E", "#F59E0B"], Inactive: ["#EDE9FE", "#5B21B6", "#8B5CF6"],
   Maintenance: ["#E0F2FE", "#075985", "#0EA5E9"],
+  "Active Incident": ["#FAE8FF", "#86198F", "#D946EF"], // fuchsia — live incident (distinct from red)
+  "In Custody": ["#CCFBF1", "#115E59", "#0D9488"],       // teal — recovered / seized
 };
 // Reporting cadence (GL-28 `update,N`): 3–60 seconds. [value(seconds), label].
 const INTERVALS = [["3", "3 seconds"], ["5", "5 seconds"], ["10", "10 seconds"], ["15", "15 seconds"], ["20", "20 seconds"], ["30", "30 seconds"], ["45", "45 seconds"], ["60", "60 seconds (1 min)"]];

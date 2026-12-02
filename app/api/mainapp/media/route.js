@@ -14,8 +14,9 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 import { NextResponse } from "next/server";
-import { listPhotos, insertPhoto } from "../../apiUtils/dataControl/media.js";
-import { getAuth } from "../../apiUtils/authUtils/session.js";
+import { listPhotos, insertPhoto, deletePhotos } from "../../apiUtils/dataControl/media.js";
+import { getAuth, requireAdmin } from "../../apiUtils/authUtils/session.js";
+import { scopeFilterFor } from "../../apiUtils/authUtils/regionScope.js";
 import { logAudit } from "../../apiUtils/dataControl/audit.js";
 
 /** Anything larger is a mistake, not a site photo. */
@@ -30,23 +31,77 @@ export async function GET(request) {
   // session.js exports getAuth and requireAdmin only, so the role check is
   // inline here rather than importing something that does not exist.
   const admin = me.role === "admin" || me.role === "superadmin";
+  const site_id = searchParams.get("site_id") || undefined;
+  // Per-DEVICE photos: each tracker's own installation shots. Without this the
+  // route ignored the filter and every device at a site showed the same gallery.
+  const device_id = searchParams.get("device_id") || undefined;
+
+  // A GALLERY request names a site or a device: its photos are visible to anyone
+  // who can view that site/device, so we scope by the caller's site visibility
+  // (the same region/list scope sites and devices use) and show ALL of them —
+  // not just the caller's own captures.
+  //
+  // A request with NEITHER is the personal capture LOG ("my photos"): that stays
+  // the caller's own captures, so it can't become an unscoped dump of every
+  // photo in their region.
+  const isGallery = !!(site_id || device_id);
+  let scope = { regions: null, siteIds: null };
+  if (!admin && isGallery) scope = await scopeFilterFor(me);
+
   try {
     const photos = await listPhotos({
-      site_id: searchParams.get("site_id") || undefined,
-      // Per-DEVICE photos: each tracker's own installation shots. Without this
-      // the route ignored the filter and every device at a site showed the same
-      // gallery — the whole site's photos, not that one device's.
-      device_id: searchParams.get("device_id") || undefined,
-      // A non-admin sees their OWN captures. Unscoped, any signed-in user could
-      // page through every site's photos with their GPS fixes and the name of
-      // whoever was standing there — which is what this data is.
-      captured_by: admin ? undefined : (me.name || me.email || "\u0000"),
+      site_id,
+      device_id,
+      regions: scope.regions,
+      siteIds: scope.siteIds,
+      captured_by: admin || isGallery ? undefined : (me.name || me.email || "\u0000"),
       limit: searchParams.get("limit") || undefined,
     });
     return NextResponse.json({ photos });
   } catch (err) {
     console.error("[media GET] error", err);
     return NextResponse.json({ error: "Failed to load photos" }, { status: 500 });
+  }
+}
+
+// DELETE /api/mainapp/media   { ids: [...] }   (ADMIN ONLY) -> bulk remove photos
+//
+// Admin-only by design: this is the "free space" housekeeping tool, so one
+// mis-tap must not let a non-admin wipe a site's evidence. (Single-photo delete,
+// including a technician removing their own just-taken shot within 30 min, stays
+// on DELETE /api/mainapp/media/:id.)
+export async function DELETE(request) {
+  const gate = requireAdmin(request);
+  if (gate.error) return gate.error;
+  const me = gate.user;
+
+  let body;
+  try { body = await request.json(); }
+  catch { return NextResponse.json({ error: "Invalid body" }, { status: 400 }); }
+
+  const ids = Array.isArray(body?.ids)
+    ? body.ids.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  if (!ids.length) return NextResponse.json({ error: "Select at least one photo" }, { status: 400 });
+  if (ids.length > 500) return NextResponse.json({ error: "Delete at most 500 photos at a time" }, { status: 422 });
+
+  try {
+    const { deleted, freedBytes } = await deletePhotos(ids);
+    logAudit(request, {
+      action: "Site photos deleted (bulk)",
+      category: "Sites",
+      detail: `${deleted} photo(s) removed by ${me.name || me.email} (administrator) — ` +
+        `~${(freedBytes / (1024 * 1024)).toFixed(1)} MB freed`,
+    });
+    return NextResponse.json({ deleted, freedBytes });
+  } catch (err) {
+    console.error("[media DELETE bulk] error", err);
+    if (String(err?.code) === "SITE_PHOTOS_MISSING")
+      return NextResponse.json(
+        { error: "Photo storage is not set up on the server yet.", code: "SITE_PHOTOS_MISSING" },
+        { status: 503 }
+      );
+    return NextResponse.json({ error: "Delete failed" }, { status: 500 });
   }
 }
 

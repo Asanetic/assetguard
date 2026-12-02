@@ -10,9 +10,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import styles from "./devices.module.css";
 import ImportDevices from "./ImportDevices.jsx";
 
-const STATUSES = ["Live", "Offline", "Testing", "Inactive", "Maintenance"];
+const STATUSES = ["Live", "Active Incident", "Offline", "Testing", "Inactive", "Maintenance", "In Custody"];
 const ORIENTATIONS = ["Vertical", "Horizontal"];
-const ST_COLOR = { live: "#10B981", offline: "#EF4444", testing: "#F59E0B", inactive: "#8B5CF6", maintenance: "#0EA5E9" };
+const ST_COLOR = { live: "#10B981", offline: "#EF4444", testing: "#F59E0B", inactive: "#8B5CF6", maintenance: "#0EA5E9", "active incident": "#D946EF", "in custody": "#0D9488" };
 
 function statusColor(s) { return ST_COLOR[String(s || "").toLowerCase()] || "#64748B"; }
 function battColor(b) { return Number(b) < 20 ? "#DC2626" : "#059669"; }

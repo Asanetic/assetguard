@@ -5,7 +5,7 @@
 //         -> insert device_telemetry -> alarm engine -> (registered) update state + alarms
 // Unregistered IMEIs are still stored (device_id NULL) and also quarantined in
 // unknown_logs, so you can see exactly what's arriving before you register them.
-import { findDeviceByImei, touchDeviceLastSeen, recordHeartbeat, markDeviceOnlineIfOffline } from "../dataControl/devices.js";
+import { findDeviceByImei, touchDeviceLastSeen, recordHeartbeat, markDeviceOnlineIfOffline, setBatteryPending, setGeofenceState } from "../dataControl/devices.js";
 import { hasOpenCriticalAlarm } from "../dataControl/deviceCommands.js";
 import { isHeartbeatStatus } from "./heartbeat.js";
 import { insertDeviceLog, insertUnknownLog } from "../dataControl/deviceLogs.js";
@@ -20,12 +20,13 @@ import { notifyTestAlarmPush } from "../notify/testAlarmPush.js";
 import { geolocate, reverseGeocodeRoad } from "./geolocate.js";
 import { isSiteUnderTest } from "./siteUnderTest.js";
 import { ensureOfflineSweep } from "./offlineSweep.js";
+import { escalateIncidentTracking } from "./incidentTracking.js";
 
 // Per-device motion/geofence state (keyed by device id, or imei when unregistered).
 function motionState(key) {
   if (!globalThis.__agMotion) globalThis.__agMotion = new Map();
   let s = globalThis.__agMotion.get(key);
-  if (!s) { s = { breached: false, dyn: [], lastSteps: null }; globalThis.__agMotion.set(key, s); }
+  if (!s) { s = { breached: false, dyn: [], lastSteps: null, batt: [] }; globalThis.__agMotion.set(key, s); }
   return s;
 }
 
@@ -97,11 +98,19 @@ export async function resolveAndStore(rec, ip, port, opts = {}) {
     try { await insertUnknownLog({ imei: rec.imei, raw: rec.raw, ip, port }); } catch {}
   }
 
-  // Heartbeats carry no telemetry; just bump last_seen for known devices.
+  // Heartbeats / keepalives carry no telemetry; just bump last_seen for known
+  // devices. A device returning from Offline usually sends a bare LK keepalive
+  // FIRST (its data UD frame can be hours away on a long interval), so this path
+  // must also CLEAR the open Device Offline alarm — not only flip the status.
+  // Clearing only in the telemetry branch below left a live, keepaliving device
+  // showing a stale Device Offline alarm until its next full report (the
+  // "false offline" symptom).
   if (!(rec.cmd === "UD" || rec.cmd === "UD2" || rec.cmd === "AL")) {
     if (known) {
       try { await touchDeviceLastSeen(device.id); } catch {}
-      // A heartbeat means it's alive — bring it back online if it was Offline.
+      // A heartbeat means it's alive — clear any open Offline alarm AND bring it
+      // back online if the sweep had marked it Offline.
+      try { await clearOpenAlarm(device.device_id || device.imei, ALARM_TYPES.DEVICE_OFFLINE); } catch {}
       try { await markDeviceOnlineIfOffline(device.id); } catch {}
     }
     return { unknown: !known, view };
@@ -150,6 +159,10 @@ export async function resolveAndStore(rec, ip, port, opts = {}) {
       if (g.location && g.location.lat != null) {
         t.lat = g.location.lat; t.lng = g.location.lng; t.accuracy = g.location.accuracy;
         t.networkLocated = true; t.geoError = null; t.locSource = g.source || "network";
+        // Which network provider located it (google | unwired). The alarm engine
+        // reads this to NOT raise a geofence from an Unwired Labs fix — those are
+        // too coarse to trust for a fence. Everything else still uses the fix.
+        t.geoProvider = g.provider || "google";
         view.geo = { source: t.locSource, provider: g.provider || "google", lat: t.lat, lng: t.lng, accuracy: t.accuracy, raw: g.raw };
         console.log(`[ingest] ${rec.imei} geolocation OK (${t.locSource} via ${g.provider || "google"}) ${t.lat},${t.lng} ±${t.accuracy}m (from ${t.cells.length} cells, ${t.wifi.length} wifi)`);
       } else {
@@ -218,7 +231,26 @@ export async function resolveAndStore(rec, ip, port, opts = {}) {
   const alarmSource = underTest ? "test" : "device";
 
   let alarms = [];
-  try { alarms = evaluate(t, devForEngine, site, motionState(known ? device.id : `imei:${rec.imei}`)) || []; } catch (e) { console.error("[ingest] engine error:", e.message); }
+  const engineState = motionState(known ? device.id : `imei:${rec.imei}`);
+  // Seed the battery-pending flag from the device row (persisted, so it survives a
+  // restart in the 12–24 h gap between the two confirming readings). For unknown
+  // devices there is no row, so the in-memory value stands.
+  if (known) {
+    engineState.battPending = device.batt_pending_since
+      ? { since: new Date(device.batt_pending_since).toISOString(),
+          pct: Number(device.batt_pending_pct) }
+      : null;
+    // Seed the geofence streak + last-accepted position (persisted, so the 3-reading
+    // confirmation and the plausibility check survive a restart).
+    engineState.geoOutCount = Number(device.geofence_out_count) || 0;
+    engineState.geoOutSince = device.geofence_out_since ? new Date(device.geofence_out_since).toISOString() : null;
+    engineState.geoRaised = !!device.geofence_raised;
+    engineState.geoLast = device.geofence_last_lat != null
+      ? { lat: Number(device.geofence_last_lat), lng: Number(device.geofence_last_lng),
+          at: device.geofence_last_at ? Date.parse(device.geofence_last_at) : Date.now() }
+      : null;
+  }
+  try { alarms = evaluate(t, devForEngine, site, engineState) || []; } catch (e) { console.error("[ingest] engine error:", e.message); }
   const alarmTypes = alarms.map((a) => a.type);
   view.alarms = alarms;
 
@@ -244,6 +276,45 @@ export async function resolveAndStore(rec, ip, port, opts = {}) {
     try { await markDeviceOnlineIfOffline(device.id); } catch {}
 
     const deviceIdText = device.device_id || device.imei;
+
+    // Geofence streak + last-accepted position: the engine updates these in
+    // engineState and sets geoDirty when an accepted reading changed them. Persist
+    // so the 3-reading confirmation and plausibility survive a restart.
+    if (engineState.geoDirty) {
+      try {
+        await setGeofenceState(device.id, {
+          outCount: engineState.geoOutCount || 0,
+          outSince: engineState.geoOutSince || null,
+          raised: !!engineState.geoRaised,
+          lastLat: engineState.geoLast?.lat ?? null,
+          lastLng: engineState.geoLast?.lng ?? null,
+          lastAtMs: engineState.geoLast?.at ?? null,
+        });
+      } catch {}
+    }
+
+    // Battery two-reading rule: persist the pending flag the engine just updated,
+    // and act on its clear signals. Only when THIS packet carried a battery
+    // reading — a packet without one leaves the flag and any open alarm untouched.
+    // (The confirming raise itself is handled in the otherAlarms loop below.)
+    if (t.battery != null && Number.isFinite(Number(t.battery))) {
+      const prevSince = device.batt_pending_since ? new Date(device.batt_pending_since).toISOString() : null;
+      const newSince = engineState.battPending?.since ?? null;
+      const prevPct = device.batt_pending_pct != null ? Number(device.batt_pending_pct) : null;
+      const newPct = engineState.battPending?.pct ?? null;
+      if (prevSince !== newSince || prevPct !== newPct) {
+        try { await setBatteryPending(device.id, engineState.battPending ?? null); } catch {}
+      }
+      if (engineState.battClearNormal) {
+        // Back to normal → clear any open battery alarm (no second confirmation).
+        try { await clearOpenAlarm(deviceIdText, ALARM_TYPES.LOW_BATTERY); } catch {}
+        try { await clearOpenAlarm(deviceIdText, ALARM_TYPES.CRITICAL_LOW_BATTERY); } catch {}
+      } else if (engineState.battSupersede) {
+        // Escalated Low → Critical: retire the now-superseded Low.
+        try { await clearOpenAlarm(deviceIdText, engineState.battSupersede); } catch {}
+      }
+    }
+
     const at = t.deviceTime || rec.deviceTime || null;
     // The time marks, not a count. See alarmEngine DEFAULTS.
     const disturbMarks = resolveConfig(device);
@@ -277,15 +348,21 @@ export async function resolveAndStore(rec, ip, port, opts = {}) {
     // a site somebody is booked to be working on is the failure this prevents.
     async function raiseAndNotify(a) {
       try {
+        const isGeo = a.type === ALARM_TYPES.GEOFENCE_EXIT;
         const row = await insertLiveAlarm({
           alarmType: a.type, value: a.value, deviceIdText,
           site: device.site || null, serial: device.imei || rec.imei,
-          // Alarm location is the SITE location (where the alarm belongs), falling
-          // back to the device position only if the site has no coordinates.
-          lat: site?.lat ?? a.lat, lng: site?.lng ?? a.lng,
+          // A GEOFENCE_EXIT stores the CONFIRMING READING's position (you need to
+          // know where the device actually was), plus its source / accuracy / streak
+          // start in `details`. Every other alarm keeps the SITE location.
+          lat: isGeo ? (a.lat ?? site?.lat) : (site?.lat ?? a.lat),
+          lng: isGeo ? (a.lng ?? site?.lng) : (site?.lng ?? a.lng),
           road: a.type === ALARM_TYPES.CRITICAL_MOTION ? road : undefined,
           at, incidentSince: dayStartIso,
           source: alarmSource,
+          details: isGeo
+            ? { source: a.geoSource, accuracy: a.geoAccuracy, out_since: a.geoSince, out_count: a.geoOutCount }
+            : undefined,
         });
         if (row && underTest) {
           notifyTestAlarmPush(row, { siteId: device.site_id, deviceIdText, pushTo, drill: forcedTest });
@@ -296,6 +373,13 @@ export async function resolveAndStore(rec, ip, port, opts = {}) {
           // notifyAlarmRaised dispatches the SMS first-thing and handles its own errors.
           notifyAlarmRaised(row, { siteId: device.site_id, deviceStatus: device.status, deviceArmed: device.armed, deviceMuteUntil: device.mute_until })
             .catch((e) => console.error("[NOTIFY] hook error:", e?.message || e));
+          // A genuine Geofence breach or Critical Motion arms INCIDENT TRACKING:
+          // push the device to 6-min reporting so it can be followed live, and start
+          // the 30-min dead window. Idempotent (one incident per device). Never for a
+          // test alarm — a technician's drill must not re-task the tracker.
+          if (a.type === ALARM_TYPES.GEOFENCE_EXIT || a.type === ALARM_TYPES.CRITICAL_MOTION) {
+            escalateIncidentTracking(device).catch((e) => console.error("[incident] escalate hook:", e?.message || e));
+          }
         } else {
           console.log(`[alarm] ${a.type} not raised (already open) — no notification`);
         }

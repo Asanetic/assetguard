@@ -354,6 +354,92 @@ export async function listNocTeams() {
   return out;
 }
 
+/**
+ * NOC teams (Admin → NOC Teams) whose coverage includes `region`, as notify
+ * "people" ({name, emails[], phones[], role}) for the SMS + email channels.
+ *
+ * A team's `covers` is a list of security regions; an EMPTY list is country-wide
+ * (covers every region). Match is case-insensitive. owner 'sec' → role
+ * "Security — NOC team" (held to Critical by the notify layer's security gate),
+ * owner 'mon' → "Monitoring — NOC team" (all severities). Never throws — a lookup
+ * failure returns [] so the rest of a site's recipients still stand.
+ *
+ * This is what makes a NOC team "registered to a region" actually receive the
+ * region's warnings and alarms: before, only NOC teams typed into a specific
+ * site's form were reached, so a region-level team got nothing.
+ */
+export async function nocTeamPeopleForRegion(region) {
+  try {
+    const { rows } = await query(
+      `SELECT owner, company, covers, phones, emails
+         FROM noc_teams
+        WHERE covers IS NULL
+           OR array_length(covers, 1) IS NULL
+           OR ($1::text IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM unnest(covers) AS cv WHERE lower(cv) = lower($1::text)))`,
+      [region || null]
+    );
+    return rows.map((t) => ({
+      name: t.company ? `${t.company} NOC` : "NOC team",
+      emails: Array.isArray(t.emails) ? t.emails : [],
+      phones: Array.isArray(t.phones) ? t.phones : [],
+      role: (t.owner === "sec" ? "Security" : "Monitoring") + " — NOC team",
+    }));
+  } catch (e) {
+    console.error("[response] nocTeamPeopleForRegion:", e?.message || e);
+    return [];
+  }
+}
+
+/**
+ * The USER-ACCOUNT MEMBERS of every NOC team whose coverage includes `region`
+ * (an empty coverage list = country-wide), as notify "people" for EMAIL.
+ *
+ * This is the email counterpart of `nocTeamMemberTokensForRegion` (push): the alarm
+ * email goes to the people who are actually on a NOC team registered under the site,
+ * at THEIR account email — not to the team's own contact-address list, and never to
+ * every 'noc' user on the platform. `phones` is deliberately empty: NOC members are
+ * reached by email + push, not SMS (SMS stays for site contacts + the response team).
+ *
+ * A member on ANY monitoring-owned covering team is "Monitoring — NOC team member"
+ * (all severities); a member only on security-owned teams carries "Security — …",
+ * which the notify layer's security gate holds to Critical alarms. De-duped per user.
+ */
+export async function nocTeamMemberPeopleForRegion(region) {
+  try {
+    const { rows } = await query(
+      `SELECT u.id, u.name, u.email, nt.owner
+         FROM noc_teams nt
+         JOIN team_members tm ON tm.team_code = nt.code
+         JOIN users u ON u.id = tm.user_id
+        WHERE u.status = 'Active'
+          AND (
+                nt.covers IS NULL
+                OR array_length(nt.covers, 1) IS NULL
+                OR ($1::text IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM unnest(nt.covers) AS cv WHERE lower(cv) = lower($1::text)))
+              )`,
+      [region || null]
+    );
+    const byUser = new Map();
+    for (const r of rows) {
+      const mon = r.owner !== "sec";
+      const prev = byUser.get(r.id);
+      if (!prev) byUser.set(r.id, { name: r.name || "", email: r.email, mon });
+      else if (mon) prev.mon = true; // a monitoring team wins over security-only labelling
+    }
+    return [...byUser.values()].map((m) => ({
+      name: m.name,
+      emails: m.email ? [m.email] : [],
+      phones: [],
+      role: (m.mon ? "Monitoring" : "Security") + " — NOC team member",
+    }));
+  } catch (e) {
+    console.error("[response] nocTeamMemberPeopleForRegion:", e?.message || e);
+    return [];
+  }
+}
+
 export async function saveNocTeam({ code, owner = "mon", company, covers = [], phones = [], emails = [], memberIds, originalCode } = {}) {
   const c = String(code || "").trim();
   if (!c) throw new Error("code required");

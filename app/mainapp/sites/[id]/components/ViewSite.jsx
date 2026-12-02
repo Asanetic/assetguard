@@ -24,6 +24,7 @@ const STATUS = {
   pending: ["#f1f5f9", "#475569", "#94a3b8"],
   offline: ["#fee2e2", "#991b1b", "#dc2626"],
   inactive: ["#f1f5f9", "#64748b", "#94a3b8"],
+  "active incident": ["#fae8ff", "#86198f", "#d946ef"],
 };
 function statusColour(s) { return STATUS[String(s || "pending").toLowerCase()] || STATUS.pending; }
 
@@ -45,7 +46,7 @@ function Detail({ label, value, sub }) {
   );
 }
 
-const ST_COLORS = { live: "#10B981", offline: "#EF4444", testing: "#F59E0B", inactive: "#8B5CF6", maintenance: "#0EA5E9" };
+const ST_COLORS = { live: "#10B981", offline: "#EF4444", testing: "#F59E0B", inactive: "#8B5CF6", maintenance: "#0EA5E9", "active incident": "#D946EF" };
 const stColor = (s) => ST_COLORS[String(s || "").toLowerCase()] || "#64748B";
 const SEV = { Critical: "#EF4444", High: "#F59E0B", Medium: "#2E6CF5", Low: "#94A3B8" };
 const sevColor = (p) => SEV[p] || "#94A3B8";

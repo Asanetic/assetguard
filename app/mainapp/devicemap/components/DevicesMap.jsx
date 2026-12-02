@@ -21,7 +21,7 @@ const FAN_PX = 36;          // ring radius (screen px) when a same-pole cluster 
 const FAN_GEO = 0.0004;     // fallback geographic offset if the projection isn't ready yet
 const DEVICE_ZOOM = 16;     // zoom level when focusing a device / group (like the sites map)
 
-const FILTERS = [["All", "All"], ["Live", "Live"], ["Offline", "Offline"], ["Testing", "Testing"], ["Inactive", "Inactive"], ["Maintenance", "Maintenance"]];
+const FILTERS = [["All", "All"], ["Live", "Live"], ["Active Incident", "Active Incident"], ["Offline", "Offline"], ["Testing", "Testing"], ["Inactive", "Inactive"], ["Maintenance", "Maintenance"], ["In Custody", "In Custody"]];
 
 function pill(s) { const c = deviceStatusColor(s); return { background: c + "1A", color: c }; }
 function battColor(b) { return Number(b) < 20 ? "#DC2626" : "#059669"; }

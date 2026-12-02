@@ -73,7 +73,16 @@ export default function AlarmsMap() {
     } catch { /* keep */ }
     finally { setLoading(false); }
   }
-  useEffect(() => { load(); }, []);
+  // Load once, then refresh IMMEDIATELY whenever the alarm set changes — a new alarm
+  // arrives (or one is closed). AppShell's 15 s summary poll fires "ag:alarms-changed",
+  // and we only redraw then, so the map reacts the moment an alarm comes in without a
+  // blind timer (an open marker popup is disturbed only when alarms actually changed).
+  useEffect(() => {
+    load();
+    const onChange = () => load();
+    window.addEventListener("ag:alarms-changed", onChange);
+    return () => window.removeEventListener("ag:alarms-changed", onChange);
+  }, []);
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase();
@@ -244,7 +253,10 @@ export default function AlarmsMap() {
                 return (
                   <div key={a.id} className={`${styles.card} ${selected === a.id ? styles.cardOn : ""}`} onClick={() => clickCard(a)}>
                     <div className={styles.cardTop}>
-                      <div className={styles.cardName}>{a.name}</div>
+                      <div className={styles.cardName}>
+                        {a.source === "test" ? <span style={{ marginRight: 6, fontSize: 10, fontWeight: 800, letterSpacing: 0.5, color: "#fff", background: "#2E6CF5", borderRadius: 6, padding: "2px 6px", verticalAlign: "middle" }}>TEST</span> : null}
+                        {a.name}
+                      </div>
                       <span className={`${styles.stPill} ${isOpen ? styles.stOpen : styles.stAck}`}>{av.status.toUpperCase()}</span>
                     </div>
                     <div className={styles.cardSub}>{a.device_id} — {a.site}</div>

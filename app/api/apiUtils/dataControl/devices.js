@@ -64,6 +64,74 @@ export async function touchDeviceLastSeen(id) {
   await query(`UPDATE devices SET last_seen = now() WHERE id = $1`, [id]);
 }
 
+// ---- battery "pending confirmation" state ---------------------------------
+// The two-reading battery rule (alarmEngine) needs the FIRST low reading to be
+// remembered until the SECOND report 12–24 h later — across process restarts —
+// so it lives on the device row, not in memory. See db/device_battery_pending.sql.
+let __battColsEnsured = null;
+export function ensureBatteryPendingColumns() {
+  if (__battColsEnsured) return __battColsEnsured;
+  __battColsEnsured = query(
+    `ALTER TABLE devices
+       ADD COLUMN IF NOT EXISTS batt_pending_since TIMESTAMPTZ,
+       ADD COLUMN IF NOT EXISTS batt_pending_pct   DOUBLE PRECISION`
+  ).catch((e) => { __battColsEnsured = null; throw e; });
+  return __battColsEnsured;
+}
+
+/**
+ * Persist (or clear) a device's battery-pending flag. `pending` is
+ * { since, pct } for the first low reading awaiting confirmation, or null to
+ * clear it. Fire-and-forget safe: never throws into the ingest path.
+ */
+export async function setBatteryPending(deviceId, pending) {
+  try {
+    await ensureBatteryPendingColumns();
+    await query(
+      `UPDATE devices SET batt_pending_since = $2, batt_pending_pct = $3 WHERE id = $1`,
+      [deviceId, pending?.since ?? null, pending ? Number(pending.pct) : null]
+    );
+  } catch (e) { console.error("[devices] setBatteryPending:", e?.message || e); }
+}
+
+// ---- geofence confirmation streak + last-accepted position -----------------
+// The geofence rule needs the consecutive-outside streak and the last accepted
+// position to survive restarts (the in-memory engine state is wiped on restart).
+// See db/device_geofence_streak.sql.
+let __geoColsEnsured = null;
+export function ensureGeofenceColumns() {
+  if (__geoColsEnsured) return __geoColsEnsured;
+  __geoColsEnsured = query(
+    `ALTER TABLE devices
+       ADD COLUMN IF NOT EXISTS geofence_out_count INTEGER,
+       ADD COLUMN IF NOT EXISTS geofence_out_since TIMESTAMPTZ,
+       ADD COLUMN IF NOT EXISTS geofence_raised    BOOLEAN,
+       ADD COLUMN IF NOT EXISTS geofence_last_lat  DOUBLE PRECISION,
+       ADD COLUMN IF NOT EXISTS geofence_last_lng  DOUBLE PRECISION,
+       ADD COLUMN IF NOT EXISTS geofence_last_at   TIMESTAMPTZ`
+  ).catch((e) => { __geoColsEnsured = null; throw e; });
+  return __geoColsEnsured;
+}
+
+/**
+ * Persist a device's geofence streak + last-accepted position. `g` is
+ * { outCount, outSince, raised, lastLat, lastLng, lastAtMs }. Never throws.
+ */
+export async function setGeofenceState(deviceId, g = {}) {
+  try {
+    await ensureGeofenceColumns();
+    await query(
+      `UPDATE devices SET geofence_out_count = $2, geofence_out_since = $3,
+              geofence_raised = $4, geofence_last_lat = $5, geofence_last_lng = $6,
+              geofence_last_at = $7
+        WHERE id = $1`,
+      [deviceId, g.outCount ?? 0, g.outSince ?? null, !!g.raised,
+       g.lastLat ?? null, g.lastLng ?? null,
+       g.lastAtMs ? new Date(g.lastAtMs).toISOString() : null]
+    );
+  } catch (e) { console.error("[devices] setGeofenceState:", e?.message || e); }
+}
+
 /**
  * A device that just reported is back online: flip it from Offline → Live. ONLY
  * touches a device whose status is currently 'Offline', so Testing / Maintenance /
@@ -81,6 +149,40 @@ export async function markDeviceOnlineIfOffline(id) {
     try { const { recomputeSitesForDevices } = await import("./sites.js"); await recomputeSitesForDevices([id]); } catch {}
   }
   return rowCount > 0;
+}
+
+/**
+ * Refresh `last_seen` for a device identified by IMEI, used by LK/CCID KEEPALIVES
+ * — they carry no telemetry to store, but they PROVE the device is alive and
+ * connected, so they must keep `last_seen` fresh or the offline sweep flags a
+ * live device (a device that keepalives often but uploads data rarely was being
+ * falsely marked Offline — and the control room paged — once 25 h passed since
+ * its last UD frame). If the sweep had already marked it Offline, flip it back to
+ * Live (Inactive/Testing/Maintenance stay sticky) and recompute its site.
+ * Returns { id, device_id, imei, was_offline } or null when no such device.
+ */
+export async function touchSeenByImei(imei) {
+  if (!imei) return null;
+  const { rows } = await query(
+    `WITH before AS (
+       SELECT id, status FROM devices WHERE imei = $1
+     ), upd AS (
+       UPDATE devices
+          SET last_seen = now(),
+              status = CASE WHEN lower(COALESCE(status,'')) = 'offline' THEN 'Live' ELSE status END
+        WHERE imei = $1
+        RETURNING id, device_id, imei
+     )
+     SELECT u.id, u.device_id, u.imei,
+            (lower(COALESCE(b.status,'')) = 'offline') AS was_offline
+       FROM upd u JOIN before b ON b.id = u.id`,
+    [imei]
+  );
+  const row = rows[0] || null;
+  if (row?.was_offline) {
+    try { const { recomputeSitesForDevices } = await import("./sites.js"); await recomputeSitesForDevices([row.id]); } catch {}
+  }
+  return row;
 }
 
 /**
@@ -108,7 +210,7 @@ export async function listStaleDevices(defaultHours = 24) {
        FROM devices d
        LEFT JOIN sites s ON s.id = d.site_id
       WHERE d.last_seen IS NOT NULL
-        AND lower(COALESCE(d.status,'')) NOT IN ('inactive','testing','maintenance')
+        AND lower(COALESCE(d.status,'')) NOT IN ('inactive','testing','maintenance','active incident','in custody')
         AND now() - d.last_seen >
             ((COALESCE(NULLIF(d.config->>'offline_hours','')::numeric, $1) * 3600
               + $2) * interval '1 second')`,
@@ -133,7 +235,8 @@ export async function recordHeartbeat(deviceId) {
   );
 }
 
-// Set a device's operational status (Live | Offline | Testing | Maintenance | Inactive).
+// Set a device's operational status (Live | Active Incident | Offline | Testing |
+// Maintenance | Inactive | In Custody).
 export async function setDeviceStatus(deviceId, status) {
   if (!deviceId || !status) return;
   await query(`UPDATE devices SET status = $2 WHERE id = $1`, [deviceId, String(status)]);
@@ -142,6 +245,48 @@ export async function setDeviceStatus(deviceId, status) {
     const { recomputeSitesForDevices } = await import("./sites.js");
     await recomputeSitesForDevices([deviceId]);
   } catch {}
+}
+
+// Mark a currently-LIVE device as "Active Incident": it has an open Critical alarm
+// but is STILL REPORTING / visible — not dead. No-op for any other status (Testing,
+// Maintenance, Inactive, In Custody, Offline, or already Active Incident), so it never
+// overrides an intentional/sticky state. Matched by device_id OR imei.
+export async function setDeviceActiveIncident(deviceIdText, serial = null) {
+  if (!deviceIdText && !serial) return false;
+  try {
+    const { rows } = await query(
+      `UPDATE devices SET status = 'Active Incident'
+        WHERE (device_id = $1 OR imei = $2)
+          AND lower(coalesce(status,'')) = 'live'
+        RETURNING id`,
+      [deviceIdText || null, serial || null]
+    );
+    if (rows[0]) { try { const { recomputeSitesForDevices } = await import("./sites.js"); await recomputeSitesForDevices([rows[0].id]); } catch {} }
+    return !!rows[0];
+  } catch (e) { console.error("[devices] setDeviceActiveIncident:", e?.message || e); return false; }
+}
+
+// Revert an "Active Incident" device to Live once NO open Critical alarm remains for
+// it — called when an alarm is closed. Leaves every other status alone (a dead
+// Inactive device, In Custody, etc. stay put), so it only ever undoes the auto
+// Active-Incident flag.
+export async function revertActiveIncidentIfResolved(deviceIdText, serial = null) {
+  if (!deviceIdText && !serial) return false;
+  try {
+    const { rows } = await query(
+      `UPDATE devices d SET status = 'Live'
+        WHERE (d.device_id = $1 OR d.imei = $2)
+          AND lower(coalesce(d.status,'')) = 'active incident'
+          AND NOT EXISTS (
+            SELECT 1 FROM alarms a
+             WHERE (a.device_id = $1 OR a.serial = $2)
+               AND a.priority = 'Critical' AND a.status <> 'Closed' AND a.source <> 'test')
+        RETURNING id`,
+      [deviceIdText || null, serial || null]
+    );
+    if (rows[0]) { try { const { recomputeSitesForDevices } = await import("./sites.js"); await recomputeSitesForDevices([rows[0].id]); } catch {} }
+    return !!rows[0];
+  } catch (e) { console.error("[devices] revertActiveIncidentIfResolved:", e?.message || e); return false; }
 }
 
 export async function listDevices({ q, site_id, status, orientation, regions, siteIds } = {}) {
@@ -248,8 +393,16 @@ async function getSiteByRef(ref) {
   }
   return null;
 }
-async function deviceIdExists(id) {
-  const { rows } = await query(`SELECT 1 FROM devices WHERE device_id = $1 LIMIT 1`, [id]);
+async function deviceIdExists(id, exceptId = null) {
+  // exceptId lets a RENAME check uniqueness while ignoring the device's own
+  // current row, so a device that already holds the target name is not bumped
+  // off it. Registration calls this with one argument (no exception).
+  const { rows } = await query(
+    exceptId == null
+      ? `SELECT 1 FROM devices WHERE device_id = $1 LIMIT 1`
+      : `SELECT 1 FROM devices WHERE device_id = $1 AND id <> $2 LIMIT 1`,
+    exceptId == null ? [id] : [id, exceptId]
+  );
   return rows.length > 0;
 }
 /** Generate a unique display id for a site + orientation (bumps on collision). */
@@ -449,6 +602,49 @@ export async function reassignDevices(ids = [], siteRef, orientation = null) {
     affected += rowCount;
   }
   return affected;
+}
+
+/**
+ * Rebuild the display IDs of every device at a site after that site's NAME or
+ * CODE changed, so each device's name still reads its site's nomenclature —
+ *   <site-number>_<SiteNamePascal>_<V|H>   e.g. 001_NairobiHeadquarters_V
+ * Without this, renaming a site leaves its devices pointing at the OLD name.
+ *
+ * Mirrors reassignDevices, but in place: each device keeps its own orientation,
+ * the name stays unique across all devices (the suffix bumps on a clash), and a
+ * device that is ALREADY correctly named is left untouched (so this is a safe
+ * no-op when the name did not really change). Returns how many were renamed.
+ *
+ * Only the text device_id changes. Telemetry and the command queue key on the
+ * numeric devices.id, and ingest matches on IMEI, so both follow the device
+ * automatically; historical alarms keep the name the device had when they were
+ * raised, which is the correct record — exactly as a site MOVE already behaves.
+ */
+export async function renameDevicesForSite(siteId) {
+  const s = await query(`SELECT id, code, name FROM sites WHERE id = $1`, [siteId]);
+  const site = s.rows[0];
+  if (!site) return 0;
+  // Oldest first, so the device that holds the un-suffixed base keeps it and the
+  // later ones take the bumped suffixes — stable against needless churn.
+  const { rows } = await query(
+    `SELECT id, device_id, orientation FROM devices WHERE site_id = $1 ORDER BY id ASC`,
+    [siteId]
+  );
+  let renamed = 0;
+  for (const d of rows) {
+    const oL = (normOrientation(d.orientation) || "Vertical").charAt(0);
+    const base = `${siteNumFromCode(site.code)}_${String(site.name || "").replace(/\s+/g, "")}_${oL}`;
+    let candidate = base, i = 1;
+    // Unique across all OTHER devices (ignore this device's own current id).
+    // eslint-disable-next-line no-await-in-loop
+    while (await deviceIdExists(candidate, d.id)) { i++; candidate = `${base}${i}`; }
+    if (candidate === d.device_id) continue; // already correctly named
+    // eslint-disable-next-line no-await-in-loop
+    await query(`UPDATE devices SET device_id = $1 WHERE id = $2`, [candidate, d.id]);
+    renamed++;
+  }
+  if (renamed) console.log(`[devices] renamed ${renamed} device(s) after site ${site.code} name/code change`);
+  return renamed;
 }
 
 /**

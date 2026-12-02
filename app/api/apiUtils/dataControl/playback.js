@@ -75,6 +75,76 @@ function haversineKm(a, b) {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
+// The fastest a tracked asset can plausibly move. A fix implying more than this
+// from the last kept point is a bad position estimate (coarse LBS/Wi-Fi), not
+// travel. Configurable via env. km/h.
+const TRACK_MAX_KPH = Number(process.env.TRACK_MAX_SPEED_KPH) || 150;
+
+/**
+ * Smooth a time-ordered track so coarse Wi-Fi / LBS fixes stop making it jump.
+ * Walks the points and keeps one only if it is believable relative to the last
+ * KEPT point:
+ *   • a GPS fix is authoritative and always kept (it anchors the line);
+ *   • a network fix is DROPPED if reaching it would need more than `maxKph`
+ *     (an impossible teleport), or if it sits within its own accuracy radius of
+ *     the last kept point (jitter — no real movement, so a stationary asset's
+ *     LBS/Wi-Fi wander doesn't wiggle the line).
+ * Tolerant of both the playback point shape ({t:seconds, src, acc}) and the live
+ * shape ({at/ts, loc_source, accuracy}); feed it CHRONOLOGICAL order.
+ */
+export function smoothTrack(points, maxKph = TRACK_MAX_KPH) {
+  if (!Array.isArray(points) || points.length < 2) return points || [];
+  const tMs = (p) => p.t != null ? p.t * 1000
+    : (p.tMs != null ? p.tMs : Date.parse(p.at || p.ts || p.received_at || 0) || 0);
+  const srcP = (p) => String(p.src ?? p.loc_source ?? "").toLowerCase();
+  const accM = (p) => Number(p.acc ?? p.accuracy ?? 0) || 0;
+  const out = [points[0]];
+  let last = points[0];
+  for (let i = 1; i < points.length; i++) {
+    const p = points[i];
+    if (srcP(p).includes("gps")) { out.push(p); last = p; continue; } // GPS always kept
+    const km = haversineKm(last, p);
+    const dtHr = Math.max(1000, tMs(p) - tMs(last)) / 3600000;
+    const accKm = Math.max(accM(p) / 1000, 0.03);   // its uncertainty, floor 30 m
+    if (km <= accKm) continue;                        // within accuracy → de-jitter
+    if (km / dtHr > maxKph) continue;                 // impossible jump → de-spike
+    out.push(p); last = p;
+  }
+  return out;
+}
+
+/**
+ * Snap the NON-GPS points of a track to the road network, so coarse LBS/Wi-Fi
+ * fixes sit on the road the device is actually travelling instead of off in a
+ * field. GPS is gospel — those points are never moved. Uses the whole ordered
+ * path for context (so a network point snaps to the road its GPS neighbours are
+ * on) but only rewrites the network points' coordinates. Graceful: no Maps key,
+ * the Roads API disabled, or any error → the track is returned unchanged. Set
+ * TRACK_SNAP_TO_ROADS=false to turn it off entirely.
+ */
+export async function snapTrackToRoads(points) {
+  if (String(process.env.TRACK_SNAP_TO_ROADS || "").toLowerCase() === "false") return points;
+  if (!Array.isArray(points) || points.length < 2) return points;
+  const isGps = (p) => String(p.src ?? p.loc_source ?? "").toLowerCase().includes("gps");
+  if (points.every(isGps)) return points;           // nothing to snap — all gospel
+  let snapFn = null;
+  try { ({ snapToRoads: snapFn } = await import("../ingest/geolocate.js")); } catch { return points; }
+  const out = points.slice();
+  for (let start = 0; start < points.length; start += 100) {
+    const chunk = points.slice(start, start + 100);
+    // eslint-disable-next-line no-await-in-loop
+    const snapped = await snapFn(chunk.map((p) => ({ lat: p.lat, lng: p.lng })));
+    if (!snapped) continue;
+    for (let j = 0; j < chunk.length; j++) {
+      const p = points[start + j];
+      if (isGps(p)) continue;                         // GPS untouched
+      const s = snapped.get(j);
+      if (s) out[start + j] = { ...p, lat: s.lat, lng: s.lng, snapped: true };
+    }
+  }
+  return out;
+}
+
 /** Build a playback route from device_telemetry for a device (device_id text) + date.
  *
  * Filtered and ordered by `received_at` — the time the PLATFORM received the fix,
@@ -105,7 +175,7 @@ export async function routeFromTelemetry(deviceIdText, date, sources = []) {
   // Clock shown in EAT so the timeline matches the calendar day the user picked.
   const start_sec = ((Math.floor(t0 / 1000) + EAT_OFFSET) % 86400 + 86400) % 86400;
 
-  const points = rows.map((r) => ({
+  const rawPoints = rows.map((r) => ({
     t: Math.max(0, Math.round((new Date(r.ts).getTime() - t0) / 1000)),
     lat: Number(r.lat), lng: Number(r.lng), spd: Math.round(Number(r.speed) || 0),
     // Where the fix came from, so a client can filter by it. `network` is
@@ -115,6 +185,10 @@ export async function routeFromTelemetry(deviceIdText, date, sources = []) {
     src: srcOf(r.loc_source),
     acc: r.accuracy == null ? null : Math.round(Number(r.accuracy)),
   }));
+  // Drop impossible jumps / sub-accuracy jitter so coarse LBS/Wi-Fi fixes don't
+  // make the track teleport, then snap the surviving non-GPS points to the road
+  // (GPS stays gospel). Summary below is computed from the clean, snapped track.
+  const points = await snapTrackToRoads(smoothTrack(rawPoints));
 
   // distance, max speed, stop detection
   let total_km = 0, max_speed = 0, stops = 0, stop_min = 0;
@@ -172,7 +246,7 @@ export async function routeFromTelemetryRange(deviceIdText, fromIso, toIso, sour
   // clock shown in EAT so it matches the from/to the user picked
   const start_sec = ((Math.floor(t0 / 1000) + EAT_OFFSET) % 86400 + 86400) % 86400;
 
-  const points = rows.map((r) => ({
+  const rawPoints = rows.map((r) => ({
     t: Math.max(0, Math.round((new Date(r.ts).getTime() - t0) / 1000)),
     lat: Number(r.lat), lng: Number(r.lng), spd: Math.round(Number(r.speed) || 0),
     // Where the fix came from, so a client can filter by it. `network` is
@@ -182,6 +256,7 @@ export async function routeFromTelemetryRange(deviceIdText, fromIso, toIso, sour
     src: srcOf(r.loc_source),
     acc: r.accuracy == null ? null : Math.round(Number(r.accuracy)),
   }));
+  const points = await snapTrackToRoads(smoothTrack(rawPoints));
 
   let total_km = 0, max_speed = 0, stops = 0, stop_min = 0;
   const waypoints = [{ label: "Start", kind: "start", t: points[0].t, lat: points[0].lat, lng: points[0].lng }];

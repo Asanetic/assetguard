@@ -11,7 +11,7 @@ import ImportSites from "./ImportSites.jsx";
 import { useFacets } from "../../lib/useFacets.js";
 
 const REGIONS = ["Nairobi", "Coast", "Western", "Rift Valley", "Eastern", "North Eastern"];
-const STATUSES = ["Live", "Testing", "Maintenance", "SMPMS", "Pending", "Offline", "Inactive"];
+const STATUSES = ["Live", "Active Incident", "Testing", "Maintenance", "SMPMS", "Pending", "Offline", "Inactive"];
 
 // Exact pill palette from the prototype.
 const PILL = {
@@ -22,6 +22,7 @@ const PILL = {
   pending:     { bg: "#F1F5F9", fg: "#475569", dot: "#64748B", label: "Pending" },
   offline:     { bg: "#FEE2E2", fg: "#991B1B", dot: "#EF4444", label: "Offline" },
   inactive:    { bg: "#EDE9FE", fg: "#5B21B6", dot: "#8B5CF6", label: "Inactive" },
+  "active incident": { bg: "#FAE8FF", fg: "#86198F", dot: "#D946EF", label: "Active Incident" },
 };
 
 function StatusPill({ status }) {

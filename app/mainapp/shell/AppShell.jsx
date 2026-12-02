@@ -116,12 +116,13 @@ export default function AppShell({ children, active, openAlarms = 0, criticalAla
       return v;
     });
   }
-  const [alarms, setAlarms] = useState({ open: openAlarms, critical: criticalAlarms });
+  const [alarms, setAlarms] = useState({ open: openAlarms, critical: criticalAlarms, tests: 0 });
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
   const prevOpenRef = useRef(alarms.open);
   const firstPollRef = useRef(true);
+  const alarmSigRef = useRef(""); // last alarm summary signature, for the change event
 
   useEffect(() => {
     let ok = true;
@@ -169,14 +170,27 @@ export default function AppShell({ children, active, openAlarms = 0, criticalAla
         const r = await fetch("/api/mainapp/alarms/summary");
         const d = r.ok ? await r.json() : null;
         if (!ok || !d) return;
-        const open = d.open || 0, critical = d.critical || 0;
+        const open = d.open || 0, critical = d.critical || 0, tests = d.tests || 0;
+        // Test alarms pop and ring exactly like real ones — they are used to prove
+        // to a client that a freshly installed device works — so the rise / siren
+        // logic runs on the COMBINED live count. The TEST badge on each row (and
+        // the "· N test" in the bar) still tells staff it was a drill.
+        const live = open + tests;
+        // Broadcast whenever the alarm set CHANGES (a new alarm arrived, or one was
+        // closed) so the Alarms pages refresh IMMEDIATELY — event-driven, no per-page
+        // timer. Skipped on the first poll (that only sets the baseline).
+        const sig = `${open}|${critical}|${tests}`;
+        if (!firstPollRef.current && alarmSigRef.current !== sig) {
+          try { window.dispatchEvent(new CustomEvent("ag:alarms-changed", { detail: { open, critical, tests, rose: live > prevOpenRef.current } })); } catch { /* ignore */ }
+        }
+        alarmSigRef.current = sig;
         // The first poll only establishes the baseline (so an initial 0 → N read
         // on page load is NOT treated as a new alarm and does not unmute). After
-        // that, a genuine RISE in the open count force-unmutes and rings.
-        if (!firstPollRef.current && open > prevOpenRef.current) setMutedPersist(false);
+        // that, a genuine RISE in the live count force-unmutes and rings.
+        if (!firstPollRef.current && live > prevOpenRef.current) setMutedPersist(false);
         firstPollRef.current = false;
-        prevOpenRef.current = open;
-        setAlarms({ open, critical });
+        prevOpenRef.current = live;
+        setAlarms({ open, critical, tests });
       } catch { /* endpoint optional */ }
     }
     poll();
@@ -187,11 +201,11 @@ export default function AppShell({ children, active, openAlarms = 0, criticalAla
   // Ring while there are open alarms and the buzzer isn't muted. Audio can't
   // start before a user gesture, so also arm it on the first interaction.
   useEffect(() => {
-    if (alarms.open > 0 && !muted) startAlarmSound();
+    if ((alarms.open + alarms.tests) > 0 && !muted) startAlarmSound();
     else stopAlarmSound();
-  }, [alarms.open, muted]);
+  }, [alarms.open, alarms.tests, muted]);
   useEffect(() => {
-    const arm = () => { resumeAudio(); if (alarms.open > 0 && !muted) startAlarmSound(); };
+    const arm = () => { resumeAudio(); if ((alarms.open + alarms.tests) > 0 && !muted) startAlarmSound(); };
     window.addEventListener("pointerdown", arm, { once: true });
     return () => { window.removeEventListener("pointerdown", arm); stopAlarmSound(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -214,7 +228,11 @@ export default function AppShell({ children, active, openAlarms = 0, criticalAla
     router.push("/mainapp/login");
   }
 
-  const showBar = alarms.open > 0;
+  // Test alarms count toward the live bar/siren so an install test pops as a real
+  // alarm (red + ringing) — it's used to prove to a client the device works. The
+  // per-row TEST badge and the "· N test" note keep it identifiable to staff.
+  const liveOpen = alarms.open + alarms.tests;
+  const showBar = liveOpen > 0;
 
   return (
     <div className={styles.shell}>
@@ -222,7 +240,8 @@ export default function AppShell({ children, active, openAlarms = 0, criticalAla
         <div className={styles.alarmBar}>
           <i className={`ti ti-alert-triangle ${styles.barIcon}`} aria-hidden="true" />
           <span className={styles.barTxt}>
-            {alarms.open} open alarms{alarms.critical ? ` — ${alarms.critical} critical` : ""}
+            {liveOpen} open alarm{liveOpen === 1 ? "" : "s"}{alarms.critical ? ` — ${alarms.critical} critical` : ""}
+            {alarms.tests > 0 ? ` · ${alarms.tests} test` : ""}
           </span>
           <button className={styles.alarmBarBtn} onClick={() => go("/mainapp/alarms")}>
             View all alarms
@@ -251,8 +270,8 @@ export default function AppShell({ children, active, openAlarms = 0, criticalAla
               >
                 <i className={`ti ${r.icon}`} style={{ fontSize: 19 }} aria-hidden="true" />
                 {r.label}
-                {r.badge && alarms.open > 0 && (
-                  <span className={styles.railBadge}>{alarms.open}</span>
+                {r.badge && liveOpen > 0 && (
+                  <span className={styles.railBadge}>{liveOpen}</span>
                 )}
               </button>
             ))}
@@ -280,7 +299,7 @@ export default function AppShell({ children, active, openAlarms = 0, criticalAla
       {/* Floating speaker — raised on Playback so it clears the transport bar */}
       <button
         suppressHydrationWarning
-        className={`${styles.speaker} ${active === "playback" ? styles.speakerRaised : ""} ${speakerPosition === "left" ? styles.speakerLeft : ""} ${alarms.open > 0 && !muted ? styles.speakerLive : ""}`}
+        className={`${styles.speaker} ${active === "playback" ? styles.speakerRaised : ""} ${speakerPosition === "left" ? styles.speakerLeft : ""} ${liveOpen > 0 && !muted ? styles.speakerLive : ""}`}
         aria-label={muted ? "Unmute alarm sound" : "Mute alarm sound"}
         style={{ color: muted ? "#94a3b8" : "#dc2626" }}
         onClick={() => { resumeAudio(); setMutedPersist((m) => !m); }}
