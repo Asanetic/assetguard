@@ -10,6 +10,7 @@
 // so it shows in the packet popup).
 import { getMapsConfig, getGeoConfig } from "../dataControl/appConfig.js";
 import { reserveCall } from "../dataControl/geoUsage.js";
+import { noteGoogleCall } from "../dataControl/googleUsage.js";
 
 const CACHE = new Map();          // fingerprint -> { location, error }
 const CACHE_MAX = 500;
@@ -107,6 +108,7 @@ export async function requestGoogleLocation(payload) {
   if (!apiKey) return { lat: null, lng: null, accuracy: null, raw: null, error: "no Google Maps API key configured (Admin → Google Maps)" };
 
   const url = `https://www.googleapis.com/geolocation/v1/geolocate?key=${encodeURIComponent(apiKey)}`;
+  noteGoogleCall("geolocation");
   try {
     const response = await fetch(url, {
       method: "POST",
@@ -222,6 +224,7 @@ export async function reverseGeocodeRoad(lat, lng) {
 
   const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${encodeURIComponent(`${lat},${lng}`)}&result_type=route&key=${encodeURIComponent(apiKey)}`;
   let road = null;
+  noteGoogleCall("geocode");
   try {
     const res = await fetch(url);
     const data = await res.json().catch(() => null);
@@ -262,6 +265,7 @@ export async function snapToRoads(path) {
   }
   const pathStr = path.slice(0, 100).map((p) => `${Number(p.lat)},${Number(p.lng)}`).join("|");
   const url = `https://roads.googleapis.com/v1/snapToRoads?interpolate=false&key=${encodeURIComponent(apiKey)}&path=${encodeURIComponent(pathStr)}`;
+  noteGoogleCall("roads");
   try {
     const res = await fetch(url);
     const data = await res.json().catch(() => ({}));

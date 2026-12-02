@@ -23,6 +23,7 @@ export const dynamic = "force-dynamic";
 import { NextResponse } from "next/server";
 import { getAuth } from "../../../apiUtils/authUtils/session.js";
 import { getMapsConfig } from "../../../apiUtils/dataControl/appConfig.js";
+import { noteGoogleCall } from "../../../apiUtils/dataControl/googleUsage.js";
 
 /** "-1.2673,36.8110" -> "-1.2673,36.8110", or null if it is not a coordinate pair. */
 function coordinate(raw) {
@@ -93,6 +94,7 @@ export async function GET(request) {
 
   let payload;
   try {
+    noteGoogleCall("directions");
     const response = await fetch(url, { cache: "no-store" });
     payload = await response.json();
   } catch (err) {
