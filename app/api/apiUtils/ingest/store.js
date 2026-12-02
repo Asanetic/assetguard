@@ -254,10 +254,17 @@ export async function resolveAndStore(rec, ip, port, opts = {}) {
   const alarmTypes = alarms.map((a) => a.type);
   view.alarms = alarms;
 
-  // Critical Motion records the road it's on — reverse-geocode the position once.
+  // Critical Motion records the road it's on. The engine flags it on EVERY moving
+  // packet, so look the road up at most once per 5 minutes per registered device.
   let road = null;
-  if (alarms.some((a) => a.type === ALARM_TYPES.CRITICAL_MOTION) && t.lat != null && t.lng != null) {
-    try { road = await reverseGeocodeRoad(t.lat, t.lng); } catch {}
+  if (known && alarms.some((a) => a.type === ALARM_TYPES.CRITICAL_MOTION) && t.lat != null && t.lng != null) {
+    if (engineState.roadAt && Date.now() - engineState.roadAt < 5 * 60 * 1000) {
+      road = engineState.road;
+    } else {
+      try { road = await reverseGeocodeRoad(t.lat, t.lng); } catch {}
+      engineState.road = road;
+      engineState.roadAt = Date.now();
+    }
     if (road) view.road = road;
   }
 

@@ -48,8 +48,12 @@ function stripHtml(text) {
     .trim();
 }
 
+// One billed request per user and destination every 30 s, however often the app asks.
+const RECENT = new Map(); // "user|destination" -> { at, body }
+
 export async function GET(request) {
-  if (!getAuth(request))
+  const me = getAuth(request);
+  if (!me)
     return NextResponse.json({ error: "Not signed in" }, { status: 401 });
 
   const { searchParams } = new URL(request.url);
@@ -62,10 +66,14 @@ export async function GET(request) {
     );
   }
 
+  const cacheKey = `${me.sub}|${to.split(",").map((n) => Number(n).toFixed(2)).join(",")}`;
+  const hit = RECENT.get(cacheKey);
+  if (hit && Date.now() - hit.at < 30000) return NextResponse.json(hit.body);
+
   let key;
   try {
     const config = await getMapsConfig();
-    key = config?.apiKey;
+    key = process.env.GOOGLE_MAPS_SERVER_KEY || config?.apiKey;
   } catch (err) {
     console.error("[directions] maps config", err);
   }
@@ -110,7 +118,7 @@ export async function GET(request) {
   const leg = route?.legs?.[0];
   if (!leg) return NextResponse.json({ error: "No route found" }, { status: 404 });
 
-  return NextResponse.json({
+  const body = {
     distance_text: leg.distance?.text || null,
     distance_m: leg.distance?.value ?? null,
     duration_text: leg.duration?.text || null,
@@ -125,5 +133,8 @@ export async function GET(request) {
       lng: step.start_location?.lng ?? null,
       maneuver: step.maneuver || null,
     })),
-  });
+  };
+  if (RECENT.size >= 500) RECENT.delete(RECENT.keys().next().value);
+  RECENT.set(cacheKey, { at: Date.now(), body });
+  return NextResponse.json(body);
 }

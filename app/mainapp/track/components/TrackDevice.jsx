@@ -132,6 +132,14 @@ export default function TrackDevice() {
   const devHeading = useRef(52);
   const navOnRef = useRef(false);
   const lastRouteAt = useRef(0);
+  const lastRouted = useRef(null);   // endpoints of the last successful route
+  const watchId = useRef(null);      // browser location watch, cleared on leave
+
+  // Leaving the screen must stop GPS tracking and Directions requests.
+  useEffect(() => () => {
+    navOnRef.current = false;
+    if (watchId.current != null) { navigator.geolocation.clearWatch(watchId.current); watchId.current = null; }
+  }, []);
   const stepsRef = useRef([]);
   const curStepRef = useRef(-1);
   const guidanceMutedRef = useRef(false);
@@ -417,7 +425,7 @@ export default function TrackDevice() {
 
   function startGeolocation() {
     if (typeof navigator === "undefined" || !navigator.geolocation) return;
-    navigator.geolocation.watchPosition(
+    watchId.current = navigator.geolocation.watchPosition(
       (p) => {
         const np = { lat: p.coords.latitude, lng: p.coords.longitude };
         const prev = myPos.current;
@@ -435,7 +443,7 @@ export default function TrackDevice() {
         }
         // Only actual responders publish their position to the mission; a watcher stays private.
         if (respondMode && canRespondRef.current) broadcastPosition(np);
-        drawWaves(); refreshDistance(); maybeRoute();
+        drawWaves(); refreshDistance(); maybeRoute(); advanceGuidance();
       },
       () => { /* denied — keep the fallback origin */ },
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
@@ -489,12 +497,17 @@ export default function TrackDevice() {
   function maybeRoute() {
     if (!navOnRef.current || !dirService.current || !dirRenderer.current || !devPos.current || !myPos.current) return;
     const now = Date.now();
-    if (now - lastRouteAt.current < 4000) return;
+    if (now - lastRouteAt.current < 30000) return;               // at most 2 a minute
+    const prev = lastRouted.current;
+    if (prev && haversine(prev.from, myPos.current) < 0.05        // km: neither end
+             && haversine(prev.to, devPos.current) < 0.05) return; // moved 50 m
     lastRouteAt.current = now;
+    const ends = { from: { ...myPos.current }, to: { ...devPos.current } };
     dirService.current.route(
       { origin: myPos.current, destination: devPos.current, travelMode: mapsApi.current.TravelMode.DRIVING },
       (res, status) => {
-        if (status !== "OK" || !res.routes[0]) return;
+        if (status !== "OK" || !res.routes[0] || !navOnRef.current) return;
+        lastRouted.current = ends;
         dirRenderer.current.setDirections(res);
         const leg = res.routes[0].legs[0];
         setDistText(leg.distance?.text || "—");
@@ -528,7 +541,7 @@ export default function TrackDevice() {
     const on = !navOnRef.current;
     navOnRef.current = on; setNavOn(on);
     if (on) {
-      lastRouteAt.current = 0; curStepRef.current = -1;
+      lastRouteAt.current = 0; lastRouted.current = null; curStepRef.current = -1;
       maybeRoute();
       flash("Live route via Google Directions API");
     } else {

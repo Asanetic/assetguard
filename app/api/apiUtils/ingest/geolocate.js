@@ -44,6 +44,33 @@ function fingerprint(cells, wifi) {
   return `c[${c}]w[${w}]`;
 }
 
+// Wi-Fi scans rarely repeat exactly, so also reuse a recent fix when the serving
+// cell is the same and at least half of the access points match.
+const SIMILAR = new Map();        // serving cell -> [{ macs, result, at }]
+const SIMILAR_TTL = 5 * 60 * 1000;
+
+const servingCell = (cells, mcc, mnc) =>
+  cells?.length ? `${mcc}:${mnc}:${cells[0].lac}:${cells[0].cid}` : "wifi-only";
+const macSet = (wifi) => new Set((wifi || []).map((x) => String(x.mac).toUpperCase()));
+
+function overlaps(a, b) {
+  const shared = [...a].filter((m) => b.has(m)).length;
+  const total = a.size + b.size - shared;
+  return total === 0 || shared / total >= 0.5;
+}
+
+function findSimilar(key, macs) {
+  const fresh = (SIMILAR.get(key) || []).filter((e) => Date.now() - e.at < SIMILAR_TTL);
+  return fresh.find((e) => overlaps(e.macs, macs))?.result || null;
+}
+
+function rememberSimilar(key, macs, result) {
+  const list = (SIMILAR.get(key) || []).filter((e) => Date.now() - e.at < SIMILAR_TTL);
+  list.push({ macs, result, at: Date.now() });
+  if (!SIMILAR.has(key) && SIMILAR.size >= CACHE_MAX) SIMILAR.delete(SIMILAR.keys().next().value);
+  SIMILAR.set(key, list.slice(-10));
+}
+
 // Build the Google Geolocation request body from a device-data object:
 //   { mcc, mnc, baseStations:[{baseStationNumber, areaCode, signal}], wifi:[{mac, signal}] }
 export function buildGoogleGeoPayload(deviceData) {
@@ -73,7 +100,7 @@ export function buildGoogleGeoPayload(deviceData) {
 // error is a human-readable string when Google can't compute a location.
 export async function requestGoogleLocation(payload) {
   let apiKey = "";
-  try { apiKey = (await getMapsConfig()).apiKey || ""; } catch {}
+  try { apiKey = process.env.GOOGLE_MAPS_SERVER_KEY || (await getMapsConfig()).apiKey || ""; } catch {}
   apiKey = apiKey ||
     process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ||
     process.env.GOOGLE_MAPS_API_KEY || "";
@@ -182,7 +209,7 @@ export async function reverseGeocodeRoad(lat, lng) {
   if (ROAD_CACHE.has(key)) return ROAD_CACHE.get(key);
 
   let apiKey = "";
-  try { apiKey = (await getMapsConfig()).apiKey || ""; } catch {}
+  try { apiKey = process.env.GOOGLE_MAPS_SERVER_KEY || (await getMapsConfig()).apiKey || ""; } catch {}
   apiKey = apiKey || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || "";
   if (!apiKey) return null;
 
@@ -225,7 +252,7 @@ export async function reverseGeocodeRoad(lat, lng) {
 export async function snapToRoads(path) {
   if (!Array.isArray(path) || path.length < 2) return null;
   let apiKey = "";
-  try { apiKey = (await getMapsConfig()).apiKey || ""; } catch {}
+  try { apiKey = process.env.GOOGLE_MAPS_SERVER_KEY || (await getMapsConfig()).apiKey || ""; } catch {}
   apiKey = apiKey || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || "";
   if (!apiKey) return null;
   // Monthly Roads budget (VPS cost cap). Over cap → raw playback points (no snapping).
@@ -275,6 +302,10 @@ export async function geolocate({ cells = [], wifi = [], mcc = null, mnc = null 
 
   const fp = fingerprint(cells, wifi);
   if (CACHE.has(fp)) return CACHE.get(fp);
+  const cellKey = servingCell(cells, mcc, mnc);
+  const macs = macSet(wifi);
+  const near = findSimilar(cellKey, macs);
+  if (near) return near;
 
   // Google is the primary resolver — ONE attempt only (no cells-only retry) — unless
   // this month's Google Geolocation budget is spent, in which case we skip Google and
@@ -335,6 +366,8 @@ export async function geolocate({ cells = [], wifi = [], mcc = null, mnc = null 
   const result = r.error
     ? { location: null, error: r.error, raw: r.raw ?? null, source: null, provider: null, trials }
     : { location: { lat: r.lat, lng: r.lng, accuracy: r.accuracy }, error: null, raw: r.raw ?? null, source, provider, trials };
+
+  if (!r.error) rememberSimilar(cellKey, macs, result);
 
   // Cache successes and stable "not found" misses (not config/network errors).
   const cacheable = !r.error || /could not compute|not\s*found|404/i.test(r.error);

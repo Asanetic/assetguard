@@ -182,7 +182,7 @@ export default function ViewDevice() {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, notFound, device, geoRadius]);
+  }, [loading, notFound, device?.site_lat, device?.site_lng, device?.status, geoRadius]);
 
   function flash(msg) { setToast(msg); setTimeout(() => setToast(""), 2400); }
 
